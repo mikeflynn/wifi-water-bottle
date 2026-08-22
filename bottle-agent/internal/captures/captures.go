@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -60,15 +61,21 @@ func (s Store) List() ([]File, error) {
 
 // Open resolves a client-supplied name against the listing and opens it.
 //
-// Three independent gates, because this is the only place a remote string
-// reaches the filesystem: the name must be a bare filename, it must appear in
-// the current listing, and the opened file must still resolve inside the
-// configured directory (which a symlink could otherwise defeat).
+// Independent gates, because this is the only place a remote string reaches
+// the filesystem: the name must be a bare filename, it must appear in the
+// current listing, the opened file must still resolve inside the configured
+// directory (which a symlink could otherwise defeat), and the final open
+// refuses to follow a symlink at all (which closes the race between the two
+// checks above and the open itself).
 func (s Store) Open(name string) (io.ReadCloser, File, error) {
 	// "." and ".." survive filepath.Base unchanged, so they need naming
 	// explicitly — otherwise they fall through to the listing check and
 	// report the wrong error.
-	if name == "" || name == "." || name == ".." ||
+	//
+	// A NUL is rejected here too, explicitly: os.Open would truncate at it,
+	// so without this check the name would silently match a shorter real
+	// entry instead of failing the way a bogus name should.
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, 0) ||
 		name != filepath.Base(name) || strings.ContainsRune(name, os.PathSeparator) || filepath.IsAbs(name) {
 		return nil, File{}, fmt.Errorf("open capture %q: %w", name, ErrUnsafeName)
 	}
@@ -100,7 +107,10 @@ func (s Store) Open(name string) (io.ReadCloser, File, error) {
 		return nil, File{}, fmt.Errorf("open capture %q: %w", name, ErrUnsafeName)
 	}
 
-	handle, err := os.Open(resolved)
+	// O_NOFOLLOW closes the TOCTOU window between the EvalSymlinks check above
+	// and this open: if the final path component became (or already was) a
+	// symlink, the kernel refuses it outright instead of following it.
+	handle, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, File{}, fmt.Errorf("open capture %q: %w", name, err)
 	}

@@ -99,6 +99,7 @@ func TestOpenRejectsPathTraversal(t *testing.T) {
 		"/etc/passwd",
 		"..",
 		"",
+		"bad\x00.wiglecsv",
 	} {
 		if _, _, err := store.Open(name); !errors.Is(err, ErrUnsafeName) {
 			t.Errorf("Open(%q) error = %v, want ErrUnsafeName", name, err)
@@ -128,5 +129,22 @@ func TestOpenRejectsASymlinkEscapingTheDirectory(t *testing.T) {
 
 	if _, _, err := store.Open("escape.wiglecsv"); err == nil {
 		t.Error("Open() error = nil, want a symlink escaping the log directory to be rejected")
+	}
+}
+
+func TestOpenRejectsASymlinkToASiblingInTheSameDirectory(t *testing.T) {
+	// A symlink whose target resolves inside Dir would pass the parent-directory
+	// check, so O_NOFOLLOW has to be the thing that refuses it — pin that here
+	// rather than relying on the escaping-symlink case alone.
+	store := storeWith(t, "Kismet-1.wiglecsv")
+	if err := os.Symlink(
+		filepath.Join(store.Dir, "Kismet-1.wiglecsv"),
+		filepath.Join(store.Dir, "alias.wiglecsv"),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := store.Open("alias.wiglecsv"); err == nil {
+		t.Error("Open() error = nil, want a symlink to a sibling file to be rejected")
 	}
 }
