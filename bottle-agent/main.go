@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/siteconfig"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/tunnel"
 )
 
@@ -66,6 +68,8 @@ func main() {
 	var err error
 	if len(args) > 0 && args[0] == "setup" {
 		err = runSetupCommand(args[1:], os.Stdout)
+	} else if len(args) > 0 && args[0] == "configure" {
+		err = runConfigureCommand(args[1:], os.Stdout)
 	} else {
 		err = runServiceCommand(args)
 	}
@@ -147,6 +151,11 @@ func startService(p paths) (*controlplane.Server, error) {
 	provisioner := lifecycle.NewProvisioner(h, jobs)
 	bus := eventbus.New(0)
 	handler := agent.New(provisioner, h, bus)
+	// Read on each Status call, so provisioning a Pi mid-session surfaces the
+	// new Kismet login without restarting the service.
+	handler.SetKismetCredentials(func() (string, string) {
+		return siteconfig.ReadCredentials(siteconfig.DefaultConfig(nil).SitePath)
+	})
 
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {
@@ -178,6 +187,53 @@ func runSetupCommand(args []string, out io.Writer) error {
 	}
 	_, err := doSetup(defaultPaths(), *profile, *outDir, out)
 	return err
+}
+
+// runConfigureCommand is what the provisioning lifecycle's "configure" step
+// shells out to. The flags mirror that call site: --preserve-existing keeps a
+// site config this agent does not own, and --backup-created is the lifecycle
+// asserting it already archived the old configuration.
+func runConfigureCommand(args []string, out io.Writer) error {
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("configure", flag.ContinueOnError)
+	preserve := fs.Bool("preserve-existing", false, "leave a Kismet site config this agent did not write untouched")
+	backupCreated := fs.Bool("backup-created", false, "the caller has already backed up the existing configuration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*preserve && !*backupCreated {
+		return errors.New("configure replaces /etc/kismet/kismet_site.conf: pass --preserve-existing, or --backup-created to confirm a backup exists")
+	}
+	cfg := siteconfig.DefaultConfig(shellRunner{})
+	cfg.Overwrite = !*preserve
+	_, err := doConfigure(context.Background(), cfg, out)
+	return err
+}
+
+// doConfigure applies the Kismet wardriver configuration and reports what it
+// did, including the web credentials the operator needs for the tunnel.
+func doConfigure(ctx context.Context, cfg siteconfig.Config, out io.Writer) (siteconfig.Result, error) {
+	result, err := siteconfig.Apply(ctx, cfg)
+	if err != nil {
+		return result, err
+	}
+	if result.Preserved {
+		fmt.Fprintf(out, "Kismet site config preserved (not written by bottle-agent): %s\n", cfg.SitePath)
+	} else {
+		fmt.Fprintf(out, "Kismet configured for wardriving: %s\n", cfg.SitePath)
+	}
+	fmt.Fprintf(out, "  capture radios:    %s\n", strings.Join(result.Interfaces, ", "))
+	fmt.Fprintf(out, "  Kismet web login:  %s / %s\n", result.Username, result.Password)
+	return result, nil
+}
+
+// shellRunner adapts host's sh -c execution to siteconfig.CommandRunner.
+type shellRunner struct{}
+
+func (shellRunner) Run(ctx context.Context, command string) error {
+	return host.New().Run(ctx, command)
 }
 
 // doSetup is the one-time local bootstrap: generate (or reuse) the CA and

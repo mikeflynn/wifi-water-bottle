@@ -146,6 +146,20 @@ sudo systemctl status bottle-agent
 
 No SSH, no WiFi needed on the Pi. Plug the direct Ethernet cable into your laptop, run `bottle-tui`, and go. `bottle-agent` starts automatically on boot via systemd.
 
+## Kismet and GPS
+
+The bootstrap installs the agent; **provisioning** (TUI Provision screen, or `bottle-tui control provision`) is what turns the Pi into a wardriver. Its `configure` phase runs `bottle-agent configure --preserve-existing --backup-created`, which:
+
+- writes `/etc/kismet/kismet_site.conf` (`0640 root:kismet`) with one `source=` line per detected USB radio (named `bottle0`, `bottle1`, …; the onboard radio is excluded unless it's the only one), `gps=gpsd:host=localhost,port=2947,reconnect=true`, a loopback-only web listener on 2501, and a generated `httpd_username`/`httpd_password`;
+- writes `/etc/systemd/system/kismet.service.d/10-bottle-agent.conf` selecting Kismet's shipped wardrive overlay via `--override wardrive` (which also enables wiglecsv logging);
+- creates `/var/lib/kismet/logs`, runs `nmcli device set <iface> managed no` for every capture radio so NetworkManager stops fighting Kismet for them, and enables `gpsd.socket`.
+
+A site config the agent didn't write — identified by a marker comment on its first line — is left completely untouched under `--preserve-existing`, and the lifecycle backs up the old configuration before any of this runs. The generated Kismet password is reused, not rotated, when provisioning runs again.
+
+Radio and GPS presence are checked in a `hardware` phase *after* installation rather than in preflight, so a bare Pi can bootstrap itself. That check re-runs on every attempt: plug in a GPS that was missing, retry the same request ID, and it proceeds.
+
+The full manual equivalent, if you'd rather configure Kismet yourself, is Part 1 of the README.
+
 ## Known gap
 
 `bottle-tui control update` / the TUI's Update screen are wired to the protocol but the agent-side `Update` handler is a deliberate stub (`"update channel resolution is not implemented yet"`) — there's no release-publishing/signing pipeline yet for it to verify against. Provision and Survey are fully wired.

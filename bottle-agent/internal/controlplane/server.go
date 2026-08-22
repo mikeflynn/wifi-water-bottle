@@ -39,6 +39,12 @@ type Status struct {
 	Ready   bool   `json:"ready"`
 	Survey  string `json:"survey"`
 	Message string `json:"message"`
+	// Kismet's web login, so a paired laptop can open the tunnelled UI
+	// without a second credential exchange. It only ever crosses the
+	// mTLS-authenticated control plane, and is never published to the event
+	// bus or written to logs.
+	KismetUsername string `json:"kismet_username,omitempty"`
+	KismetPassword string `json:"kismet_password,omitempty"`
 }
 type Handler interface {
 	Status(context.Context) (Status, error)

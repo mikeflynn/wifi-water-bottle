@@ -102,6 +102,85 @@ func TestProvisionIsResumableAndIdempotent(t *testing.T) {
 	}
 }
 
+func TestProvisionInstallsPackagesBeforeRequiringGPS(t *testing.T) {
+	// A bare Pi has no gpsd until the packages step installs it, so the GPS
+	// gate must come after installation rather than in preflight.
+	host := newHost()
+	host.gps = false
+	workflow := NewProvisioner(host, NewMemoryJobs())
+
+	job, err := workflow.Run(context.Background(), ProvisionRequest{ID: "provision-gps", ConfirmConfigChanges: true})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if job.State != Failed || job.Phase != "hardware" {
+		t.Fatalf("job state = %s phase = %s, want failed/hardware", job.State, job.Phase)
+	}
+	if !strings.Contains(job.Message, "GPS") {
+		t.Errorf("message = %q, want it to mention GPS", job.Message)
+	}
+	if len(host.commands) < 3 {
+		t.Fatalf("expected packages/configure/services to run before the GPS gate, got %#v", host.commands)
+	}
+}
+
+func TestProvisionRequiresRadioAfterInstall(t *testing.T) {
+	host := newHost()
+	host.radios = 0
+	workflow := NewProvisioner(host, NewMemoryJobs())
+
+	job, err := workflow.Run(context.Background(), ProvisionRequest{ID: "provision-radio", ConfirmConfigChanges: true})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if job.State != Failed || job.Phase != "hardware" {
+		t.Fatalf("job state = %s phase = %s, want failed/hardware", job.State, job.Phase)
+	}
+	if !strings.Contains(job.Message, "radio") {
+		t.Errorf("message = %q, want it to mention the radio", job.Message)
+	}
+}
+
+func TestProvisionRechecksHardwareOnRetry(t *testing.T) {
+	// The hardware gate is a check, not a checkpoint: plugging the GPS in and
+	// retrying the same request ID must succeed rather than skip the gate.
+	host := newHost()
+	host.gps = false
+	jobs := NewMemoryJobs()
+	workflow := NewProvisioner(host, jobs)
+	req := ProvisionRequest{ID: "provision-retry", ConfirmConfigChanges: true}
+
+	if _, err := workflow.Run(context.Background(), req); err != nil {
+		t.Fatalf("first Run() error = %v", err)
+	}
+	host.gps = true
+
+	job, err := workflow.Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second Run() error = %v", err)
+	}
+	if job.State != Succeeded {
+		t.Fatalf("job = %#v, want succeeded once GPS appeared", job)
+	}
+}
+
+func TestProvisionConfiguresWithTheAgentsOwnSubcommand(t *testing.T) {
+	host := newHost()
+	workflow := NewProvisioner(host, NewMemoryJobs())
+
+	if _, err := workflow.Run(context.Background(), ProvisionRequest{ID: "provision-cfg", ConfirmConfigChanges: true}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	want := "bottle-agent configure --preserve-existing --backup-created"
+	for _, command := range host.commands {
+		if command == want {
+			return
+		}
+	}
+	t.Fatalf("configure step ran %#v, want %q", host.commands, want)
+}
+
 func TestProvisionRejectsUnsupportedHardware(t *testing.T) {
 	host := newHost()
 	host.arch = "amd64"

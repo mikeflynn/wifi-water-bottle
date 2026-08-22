@@ -15,7 +15,11 @@ This procedure exercises the Pi-side lifecycle workflow after the mTLS control-p
 1. Flash Bookworm 64-bit, then run `./deploy/bootstrap-pi.sh <user>@<pi>` (or the manual equivalent) to install `bottle-agent`, run `bottle-agent setup --profile <name>`, and configure the `eth0` link — see `docs/pi-setup.md`. Boot with Ethernet connected.
 2. Import the profile in `bottle-tui` (`control profile import`). Pairing already happened locally during `setup`; there is no separate runtime pairing step.
 3. In the TUI, choose `Provision`. Inspect the plan, including package list and proposed config paths, then explicitly confirm.
-4. Observe durable phases: `preflight`, `backup`, `packages`, `configure`, `services`, `health`, `complete`.
+4. Observe durable phases: `preflight`, `backup`, `packages`, `configure`, `services`, `hardware`, `health`, `complete`.
+   Verify `configure` wrote `/etc/kismet/kismet_site.conf` (`0640 root:kismet`) and `/etc/systemd/system/kismet.service.d/10-bottle-agent.conf`, and that `systemctl show kismet -p ExecStart` includes `--override wardrive`.
+   With multiple USB adapters attached, verify one `source=` line per USB radio, that the onboard radio is absent, and that each capture radio shows `unmanaged` in `nmcli device status`.
+   With the GPS unplugged, verify the job fails at `hardware` — not `preflight` — and that `packages`/`configure` already ran. Plug it in, retry the same request ID, and verify it proceeds without repeating completed checkpoints.
+   Verify the TUI's tunnel screen shows the Kismet web login from `Status`, and that the same credentials appear nowhere in `bottle-tui control logs`.
 5. Verify `systemctl is-active bottle-agent kismet`; verify Kismet listens only on loopback (`ss -ltnp`); verify `bottle-agent` only listens at `10.77.0.1:7443`; verify owner-only modes for config, credentials, and state. The one other service reachable on `eth0` is dnsmasq's DHCP server on UDP/67 — `port=0` in `deploy/bottle-agent-link.conf` means it must not be listening on TCP/53 or UDP/53.
 6. Re-run the same request ID after a deliberate laptop reconnect. It must return the original successful job and execute no installation steps a second time.
 

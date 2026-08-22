@@ -172,3 +172,28 @@ func TestSurveyPublishesErrorEventOnCommandFailure(t *testing.T) {
 		t.Fatalf("expected an error event to be published")
 	}
 }
+
+func TestStatusCarriesKismetCredentialsToPairedLaptops(t *testing.T) {
+	h, _, _ := newHandler()
+	h.SetKismetCredentials(func() (string, string) { return "bottle", "s3cret" })
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.KismetUsername != "bottle" || status.KismetPassword != "s3cret" {
+		t.Errorf("status = %#v, want the Kismet web login the tunnel needs", status)
+	}
+}
+
+func TestStatusOmitsKismetCredentialsBeforeConfiguration(t *testing.T) {
+	h, _, _ := newHandler()
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.KismetUsername != "" || status.KismetPassword != "" {
+		t.Errorf("status = %#v, want empty credentials on an unconfigured Pi", status)
+	}
+}

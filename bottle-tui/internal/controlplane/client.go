@@ -39,6 +39,11 @@ type Status struct {
 	Ready   bool   `json:"ready"`
 	Survey  string `json:"survey"`
 	Message string `json:"message"`
+	// Kismet's web login, supplied by the Pi over the authenticated control
+	// plane so the tunnelled UI can be opened without a second credential
+	// exchange. Display only — never logged or persisted.
+	KismetUsername string `json:"kismet_username,omitempty"`
+	KismetPassword string `json:"kismet_password,omitempty"`
 }
 type Event struct{ model.Event }
 

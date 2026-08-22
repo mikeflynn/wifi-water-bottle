@@ -139,7 +139,7 @@ func (p *Provisioner) Run(ctx context.Context, req ProvisionRequest) (Job, error
 	}
 	steps := []struct{ checkpoint, command string }{
 		{"packages", "apt-get install --yes kismet gpsd nftables"},
-		{"configure", "bottle-provisioner configure --preserve-existing --backup-created"},
+		{"configure", "bottle-agent configure --preserve-existing --backup-created"},
 		{"services", "systemctl enable --now bottle-agent kismet"},
 	}
 	for _, step := range steps {
@@ -152,6 +152,12 @@ func (p *Provisioner) Run(ctx context.Context, req ProvisionRequest) (Job, error
 			return p.fail(job, step.checkpoint, err)
 		}
 		job.Completed[step.checkpoint] = true
+	}
+	// The hardware gate is deliberately not a checkpoint: it runs on every
+	// attempt, so plugging in a missing GPS or radio and retrying the same
+	// request ID re-evaluates it instead of skipping it.
+	if err := p.hardware(); err != nil {
+		return p.fail(job, "hardware", err)
 	}
 	if err := p.host.HealthCheck(); err != nil {
 		return p.fail(job, "health", err)
@@ -174,6 +180,13 @@ func (p *Provisioner) preflight() error {
 	if !p.host.HasEthernet("eth0") {
 		return errors.New("required management interface eth0 is unavailable")
 	}
+	return nil
+}
+
+// hardware gates on the capture hardware itself. It runs after the packages
+// and configure steps, not in preflight: a bare Pi has no gpsd listening
+// until provisioning installs and enables it.
+func (p *Provisioner) hardware() error {
 	if p.host.RadioCount() == 0 {
 		return errors.New("no supported radio is visible")
 	}

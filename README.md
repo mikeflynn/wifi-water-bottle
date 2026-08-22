@@ -1,63 +1,292 @@
 # Wifi Water Bottle
 
-A Raspberry Pi mounted in a water bottle for war driving or other wireless network experiments. The Pi is powered by a battery pack and controlled remotely via `bottle-tui`, a terminal app that runs on your laptop.
+A Raspberry Pi wardriving rig that lives inside a water bottle. The Pi runs Kismet and a GPS, is powered by a USB battery pack, and has no network exposure at all except one Ethernet port. You drive/walk around with it, then plug it into your laptop and drive the whole thing from `bottle-tui`, a terminal app on the laptop side.
 
-## Links
+There is no cloud service, no SSH in the day-to-day path, and no remote shell. The laptop talks to the Pi over a typed, JSON-framed RPC on a TLS 1.3 mTLS socket at a fixed address (`10.77.0.1:7443`), using a client certificate stored in the laptop's OS keychain.
 
-- [Project Page on hydrox.fun](https://hydrox.fun/projects/dew-the-wifi/)
-- [Printables](https://www.printables.com/model/1167677-wifi-water-bottle-skeleton)
-- [Pi setup (one time per Pi)](docs/pi-setup.md)
-- [Integrated client workflow status](docs/integration-status.md)
-- [Pi provision/update hardware test](docs/pi-provision-update-test.md)
-- [Secure Kismet tunnel contract](docs/kismet-tunnel.md)
+- [Project page on hydrox.fun](https://hydrox.fun/projects/dew-the-wifi/)
+- [Printables model](https://www.printables.com/model/1167677-wifi-water-bottle-skeleton) — the STLs are also in [`stl/`](stl/)
 
-## Getting started
+## What's in the repo
 
-**1. Set up the Pi (once per Pi).** Flash it, get SSH access, then from this repo:
+| Path | What it is |
+| --- | --- |
+| `bottle-agent/` | The Go service that runs on the Pi: mTLS control plane, provisioning/update lifecycle, event bus, Kismet tunnel relay, local CA (`bottle-agent setup`). |
+| `bottle-tui/` | The laptop app: interactive Bubble Tea console (default), plus scripted `control` and `wigle` subcommands. |
+| `deploy/` | `bootstrap-pi.sh` (one-command Pi install, run from the laptop), the remote half it runs, the systemd unit, and the dnsmasq config for the direct link. |
+| `docs/` | [Pi setup](docs/pi-setup.md), [integration status](docs/integration-status.md), [hardware test procedure](docs/pi-provision-update-test.md), [Kismet tunnel contract](docs/kismet-tunnel.md). |
+| `stl/` | Printable base and mount. |
+
+Two Go modules (`bottle-agent`, `bottle-tui`), Go 1.24+. `bottle-agent` has no third-party dependencies; `bottle-tui` uses Bubble Tea/Lipgloss and `go-keyring`.
+
+---
+
+# Part 1 — Build the wardriver (Pi from scratch)
+
+**Most of this is now automated.** Provisioning installs Kismet and gpsd and writes their configuration for you (`bottle-agent configure`, covered in Part 2), so on a normal build you only need §1.1 and §1.2 here, then jump to Part 2. The rest of this part documents what provisioning does — worth reading if you want different settings, are debugging a step, or would rather set the radio and GPS up yourself before letting the agent take over.
+
+If you do configure Kismet by hand, keep the marker comment out of `/etc/kismet/kismet_site.conf` (or just write your own file): provisioning treats any site config it doesn't recognise as yours and leaves it untouched.
+
+Run this only on equipment and RF environments you're authorized to use.
+
+## 1.1 Hardware
+
+- **Raspberry Pi 4 or 5, arm64.** The provision preflight hard-requires `arm64` and Bookworm.
+- **microSD with ≥ 2 GiB free** after the OS install (preflight minimum).
+- **One or more USB Wi-Fi adapters that do real monitor mode.** Provisioning configures every USB radio it finds as its own capture source, so three adapters give roughly three times the channel coverage per pass. The Pi's onboard `wlan0` can technically be a Kismet source, but an external USB adapter is what you want — mt7612u/mt7601u (e.g. Alfa AWUS036ACM) and rt2800usb-class adapters work out of the box on Bookworm. Realtek 88xxau parts need out-of-tree drivers; avoid them unless you like DKMS.
+- **A USB GPS.** Any u-blox-style USB receiver that gpsd recognizes (shows up as `/dev/ttyACM0` or `/dev/ttyUSB0`). A serial/GPIO HAT works too, with an extra step below.
+- **USB battery pack** and a USB breakout, plus the printed base and mount.
+- **A USB Ethernet adapter for the laptop** if your laptop has no Ethernet port — the day-to-day link is a plain Ethernet cable.
+
+## 1.2 Flash the OS and get SSH
+
+Flash **Raspberry Pi OS Bookworm, 64-bit**. In Raspberry Pi Imager, use "Edit Settings" before writing: set a hostname, enable SSH, set a user, and configure Wi-Fi.
+
+**Use Wi-Fi for this setup session, not Ethernet.** Part 2 reconfigures `eth0` into the dedicated laptop link, which would cut an SSH session arriving over `eth0`.
+
+```sh
+ssh <user>@<pi-hostname>.local
+sudo apt update && sudo apt full-upgrade -y
+```
+
+## 1.3 Install Kismet
+
+Kismet's own repo has current arm64 Bookworm builds; the Debian archive's version lags badly.
+
+```sh
+sudo apt install -y ca-certificates wget gnupg
+wget -O - https://www.kismetwireless.net/repos/kismet-release.gpg.key --quiet \
+  | gpg --dearmor | sudo tee /usr/share/keyrings/kismet-archive-keyring.gpg >/dev/null
+echo 'deb [signed-by=/usr/share/keyrings/kismet-archive-keyring.gpg] https://www.kismetwireless.net/repos/apt/release/bookworm bookworm main' \
+  | sudo tee /etc/apt/sources.list.d/kismet.list >/dev/null
+sudo apt update
+sudo apt install -y kismet
+```
+
+Say **yes** when the package offers the suid-root capture helper install — that's what lets Kismet run as an unprivileged user while still controlling interfaces. Then add yourself to the `kismet` group and reboot (Linux won't refresh group membership otherwise):
+
+```sh
+sudo usermod -aG kismet "$USER"
+sudo reboot
+```
+
+## 1.4 Install and verify GPS
+
+```sh
+sudo apt install -y gpsd gpsd-clients
+```
+
+Edit `/etc/default/gpsd`:
+
+```sh
+DEVICES="/dev/ttyACM0"        # your receiver; check `ls -l /dev/serial/by-id/`
+GPSD_OPTIONS="-n"             # poll without waiting for a client
+USBAUTO="true"
+```
+
+<details>
+<summary>Serial / GPIO HAT receiver instead of USB</summary>
+
+Use `DEVICES="/dev/serial0"`, then free the port from the kernel console: `sudo raspi-config` → Interface Options → Serial Port → login shell **no**, serial hardware **yes**. Reboot.
+
+</details>
+
+The agent's preflight decides "GPS is visible" by dialing **TCP `127.0.0.1:2947`**, so gpsd's socket must actually be listening at boot:
+
+```sh
+sudo systemctl enable --now gpsd.socket gpsd
+sudo systemctl restart gpsd
+cgps -s        # wait for a fix outdoors; ctrl-c to exit
+gpspipe -w -n 5
+```
+
+If `cgps` shows no device, `gpsd` picked the wrong node — recheck `/dev/serial/by-id/`.
+
+## 1.5 Point Kismet at the radio, the GPS, and loopback only
+
+**`bottle-agent configure` writes exactly this file for you during provisioning** — it's reproduced here so you know what lands on the Pi, and so you can write your own instead.
+
+All overrides go in `/etc/kismet/kismet_site.conf`. Kismet loads it last, so its options replace same-named options from the shipped configs, and package upgrades never touch it.
+
+```sh
+sudo tee /etc/kismet/kismet_site.conf >/dev/null <<'EOF'
+# --- capture sources: one line per monitor-mode adapter ---
+source=wlan1:type=linuxwifi,name=bottle0
+source=wlan2:type=linuxwifi,name=bottle1
+source=wlan3:type=linuxwifi,name=bottle2
+
+# --- GPS via gpsd ---
+gps=gpsd:host=localhost,port=2947,reconnect=true
+
+# --- web/API listener: loopback ONLY ---
+# The laptop reaches this through the agent's authenticated tunnel, never
+# over the wire. Binding anything but loopback breaks the security model.
+httpd_bind_address=127.0.0.1
+httpd_port=2501
+httpd_username=bottle
+httpd_password=<generated>
+
+# --- logging ---
+log_prefix=/var/lib/kismet/logs/
+EOF
+
+sudo chown root:kismet /etc/kismet/kismet_site.conf && sudo chmod 640 /etc/kismet/kismet_site.conf
+sudo mkdir -p /var/lib/kismet/logs
+sudo chgrp kismet /var/lib/kismet/logs && sudo chmod 2775 /var/lib/kismet/logs
+```
+
+Replace the interface names with your own (`ip link`) — one `source=` line per adapter, since Kismet hops each independently and more radios means more channel coverage per pass. Keep NetworkManager's hands off all of them, or it will fight Kismet for the interfaces:
+
+```sh
+for i in wlan1 wlan2 wlan3; do sudo nmcli device set "$i" managed no; done
+```
+
+**Which radios provisioning picks:** every USB-attached wireless interface, in `/sys/class/net` order, named `bottle0`, `bottle1`, … The Pi's onboard radio is deliberately excluded whenever at least one USB adapter is present — it's a poor capture device and is often the Pi's own network. On a build with no USB adapter at all, it falls back to whatever wireless interfaces exist, so a minimal rig still works.
+
+**Wardrive mode.** Kismet ships an overlay at `/etc/kismet/kismet_wardrive.conf` that turns off non-AP tracking, most IDS work, packet logging and handshake retention, applies a kernel BPF filter to management+EAPOL frames, drops HT20/HT40/VHT channels so the hop list cycles faster while you're moving — and enables **wiglecsv logging**, writing WiGLE-ready CSV directly, with rows only when GPS has a fix. Select it with `--override wardrive`, which outranks every config file including site conf. Provisioning does this with a systemd drop-in at `/etc/systemd/system/kismet.service.d/10-bottle-agent.conf`; by hand:
+
+```sh
+sudo systemctl edit kismet     # [Service] / ExecStart= / ExecStart=/usr/bin/kismet --no-ncurses --override wardrive
+```
+
+**Web login.** Kismet normally makes you create a user on first launch and stores it per-user in `~/.kismet/kismet_httpd.conf` — fragile, because systemd may run Kismet as a different user than the one you set up under. The `httpd_username`/`httpd_password` lines above are the global override, which avoids the interactive first run entirely. Provisioning generates the password, keeps the file `0640 root:kismet`, and hands the credentials to your paired laptop over the control plane — the TUI shows them on the tunnel screen.
+
+## 1.6 Make Kismet a systemd service
+
+The agent starts and stops surveys with `systemctl start|stop kismet`, and its health check requires `kismet` to be active **and** reachable on `127.0.0.1:2501`. Check whether the package already gave you a unit:
+
+```sh
+systemctl cat kismet
+```
+
+If it did, just set the user it runs as (`sudo systemctl edit kismet`, adding `[Service]` / `User=` / `Group=kismet`). If it didn't, install one:
+
+```sh
+sudo tee /etc/systemd/system/kismet.service >/dev/null <<'EOF'
+[Unit]
+Description=Kismet
+After=network.target gpsd.socket
+Wants=gpsd.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/kismet --no-ncurses
+User=kismet
+Group=kismet
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+```
+
+Whether to `systemctl enable kismet` is a real choice: enabled means Kismet captures from boot (good for a battery-powered bottle you just switch on), disabled means capture only starts when you press start in the TUI. The agent's provision step runs `systemctl enable --now bottle-agent kismet`, so provisioning will enable it either way.
+
+Note that provisioning's drop-in sets `ExecStart` for you, so if you write your own unit, leave the binary path where the drop-in expects it (`/usr/bin/kismet`) or edit the drop-in to match.
+
+Verify:
+
+```sh
+sudo systemctl start kismet
+systemctl is-active kismet
+ss -ltnp | grep 2501     # must show 127.0.0.1:2501, never 0.0.0.0
+```
+
+At this point the Pi is a working wardriver. Part 2 makes it drivable from the laptop.
+
+---
+
+# Part 2 — Install the agent and pair your laptop
+
+One command from your laptop, at the repo root, while the Pi is still on Wi-Fi:
 
 ```sh
 ./deploy/bootstrap-pi.sh <user>@<pi-hostname>.local
 ```
 
-That installs `bottle-agent`, pairs a laptop profile (all local, no network round-trip), configures the direct Ethernet link, and imports the profile into your credential store. Full walkthrough, including doing it by hand: [docs/pi-setup.md](docs/pi-setup.md).
+That cross-compiles `bottle-agent` for linux/arm64, installs it with its systemd unit, generates a private CA and the Pi's server certificate, issues and pairs a laptop client certificate locally (no network round-trip, nothing to approve remotely), reconfigures `eth0` as `10.77.0.1/30` with dnsmasq handing the laptop `10.77.0.2`, starts the service, then copies the profile back and imports it into your Mac's Keychain.
 
-**2. Import the profile on your laptop** — the bootstrap script already did this. By hand:
+It needs Go on the laptop and passwordless sudo on the Pi. It's safe to re-run: the binary is upgraded in place, and an existing CA and profile are reused rather than replaced.
 
-```sh
-cd bottle-tui
-go run . control profile import --ca ca.pem --cert client-cert.pem --key client-key.pem --id laptop-profile
-```
+Flags worth knowing:
 
-(the exact command, with real file paths, is printed at the end of Pi setup)
+- `--profile NAME` — pair a second laptop. Reuses the CA, just adds a pairing.
+- `--iface IFACE` — use something other than `eth0` for the direct link.
+- `--skip-import` — copy the profile to `~/NAME` and leave the keychain import to you.
 
-**3. Day to day: plug in the direct Ethernet cable and launch the TUI.**
+If it reports that it **skipped** the interface step, your SSH session was arriving over `eth0`; everything else installed fine, and it printed the commands to run from a local console.
+
+The manual, step-by-step equivalent — useful for debugging one step — is in [docs/pi-setup.md](docs/pi-setup.md).
+
+**Then provision, from the TUI's Provision screen (or `control provision`).** That's the step that installs Kismet, gpsd and nftables, runs `bottle-agent configure` to write the Kismet wardriver configuration from Part 1 §1.5, enables the services, and verifies the result. Its phases are `preflight → backup → packages → configure → services → hardware → health → complete`:
+
+- `preflight` gates on things that must already be true: arm64, Bookworm, ≥2 GiB free, `eth0` present.
+- `backup` archives any existing `kismet.conf`/`config.yaml` first, and won't touch an existing configuration at all without your explicit confirmation.
+- `configure` writes `kismet_site.conf` and the wardrive drop-in, frees the radio from NetworkManager, and enables `gpsd.socket`. It preserves a site config it didn't write.
+- `hardware` is checked *after* installation, not before — a bare Pi has no gpsd to detect until this run installs it. It re-runs on every retry, so plugging in a missing GPS and re-provisioning with the same request ID just works.
+
+Re-running a request ID that already succeeded returns the original job and installs nothing twice.
+
+**Why `10.77.0.1` is not configurable:** it's baked into the server certificate's SAN and pinned as the client's expected `ServerName`. The laptop's address isn't pinned to anything, which is why DHCP can hand it out and your laptop needs no network configuration at all. The DHCP offer deliberately carries no router and no DNS option, because macOS ranks Ethernet above Wi-Fi and an offer with a gateway would steal your default route the moment you plug the bottle in.
+
+---
+
+# Part 3 — Day to day
+
+Plug the Ethernet cable into your laptop (leave the adapter on DHCP) and run:
 
 ```sh
 cd bottle-tui
 go run .
 ```
 
-That's the interactive console — dashboard, provision, update, survey with live logs, Kismet tunnel, and WiGLE screens. See [docs/integration-status.md](docs/integration-status.md) for keybindings.
+No SSH, no Wi-Fi on the Pi. `bottle-agent` starts on boot via systemd.
 
-## Pi control-plane workflow
+## The TUI
 
-The laptop operator path uses a typed JSON-framed RPC over TLS 1.3 mTLS. The Pi endpoint is fixed at `10.77.0.1:7443`; the client certificate, private key, and pinned CA are loaded from the OS secure store.
+Seven screens, switched with `1`–`7`, `]`/`[` (bracket keys work even while a text field has focus), or `tab`/`shift+tab` within a form:
 
-Everything above is also available as scripted, non-interactive commands — useful for automation or the hardware test procedure:
+| Screen | What it does |
+| --- | --- |
+| Dashboard | Connection and agent status. |
+| Pairing | Import a profile into the OS credential store. |
+| Provision | Run the Pi-side provisioning job; shows durable phases. |
+| Update | Wired to the protocol; the agent side is a stub — see [Known gaps](#known-gaps). |
+| Survey | Start/stop Kismet, with the live redacted event viewport (`p` pauses/scroll-locks). |
+| Tunnel | Kismet loopback tunnel — `t` starts, `c` closes. Shows the Pi's Kismet web login beside the URL. |
+| WiGLE | Preview / export / upload; `c` opens credential entry. |
+
+Provision, update, survey start/stop, and WiGLE upload all route through a confirm modal. Provision and update require retyping the request ID or version — matching the confirmation the Pi itself enforces server-side. `?` toggles the key hints; `q`/`ctrl+c` quits, prompting first if a tunnel is still open.
+
+## The same thing, scripted
+
+Every TUI action has a non-interactive equivalent, for automation and the hardware test procedure:
 
 ```sh
 cd bottle-tui
+go run . control profile import --ca ca.pem --cert client-cert.pem --key client-key.pem --id laptop-profile
 go run . control provision --request-id provision-2026-08-14 --confirm
 go run . control survey start --confirm
 go run . control logs
+go run . control survey stop --confirm
 go run . control tunnel --port 2501
 ```
 
-The tunnel is deliberately limited to laptop `127.0.0.1` and the Pi's Kismet literal loopback — there is no arbitrary remote-shell operation. See [docs/integration-status.md](docs/integration-status.md) and [docs/pi-provision-update-test.md](docs/pi-provision-update-test.md) for the full direct-Ethernet procedure.
+Provisioning and updates require a stable request ID; re-running one that already succeeded returns the original job and executes nothing a second time.
+
+## The Kismet tunnel
+
+`control tunnel` (or `t` on the Tunnel screen) opens a loopback listener on your laptop and relays each browser connection over a fresh authenticated mTLS stream to the Pi, which connects it to its own literal-loopback Kismet. Then open `http://127.0.0.1:2501/`.
+
+The Kismet login is fetched from the Pi with the tunnel's Status call and shown next to the URL — it crosses only the mTLS-authenticated control plane, is held in memory for display, and is never logged or written to the event stream.
+
+This is deliberately not an SSH forward and not a general-purpose tunnel: the destination is pinned at construction time and never taken from the client, the Pi side rejects any Kismet address that isn't a literal loopback, and the laptop side refuses to bind anything but `127.0.0.1`. A busy port fails with `LOCAL_PORT_UNAVAILABLE` rather than silently falling back. Full contract: [docs/kismet-tunnel.md](docs/kismet-tunnel.md).
 
 ## WiGLE export and upload
 
-`bottle-tui` accepts a portable JSON array of Wi-Fi observations (`bssid`, `ssid`, `auth_mode`, `first_seen` in RFC3339, `channel`, `frequency_mhz`, `rssi`, `latitude`, `longitude`, `altitude_meters`, and `accuracy_meters`). It validates records, lowercases BSSIDs, preserves supplied UTC timestamps and location metadata, and reports skipped malformed records before any action.
+`bottle-tui` reads a portable JSON array of Wi-Fi observations (`bssid`, `ssid`, `auth_mode`, `first_seen` as RFC3339, `channel`, `frequency_mhz`, `rssi`, `latitude`, `longitude`, `altitude_meters`, `accuracy_meters`). It validates records, lowercases BSSIDs, preserves supplied UTC timestamps and location metadata, and reports skipped malformed records before doing anything.
 
 ```sh
 cd bottle-tui
@@ -65,14 +294,42 @@ go run . wigle preview --input capture.json
 go run . wigle export --input capture.json --output capture.wiglecsv
 ```
 
-The output is WiGLE CSV v1.6 with Wi-Fi rows only. Cell and Bluetooth rows, RCOIs, and manufacturer IDs are unsupported because the capture interchange does not contain reliable values for them.
+Output is WiGLE CSV v1.6, Wi-Fi rows only. Cell and Bluetooth rows, RCOIs, and manufacturer IDs are unsupported because the capture interchange has no reliable values for them.
 
-Uploading is external disclosure. Create a WiGLE API name/token at https://wigle.net/account, authorize the upload under your WiGLE account, then save it in the operating system credential store (macOS Keychain; Linux Secret Service):
+Uploading is external disclosure. Create an API name/token at <https://wigle.net/account>, then store it in the OS credential store (macOS Keychain; Linux Secret Service):
 
 ```sh
-# Reads two whitespace-delimited values from standard input; neither is written to config or logs.
+# Reads two whitespace-delimited values from stdin; neither is written to config or logs.
 go run . wigle credentials set
 go run . wigle upload --input capture.json --confirm
 ```
 
-Upload cannot occur without `--confirm`. The client sends multipart form data to WiGLE's `/api/v2/file/upload` endpoint using HTTP Basic authentication, retries only transport failures and HTTP 429/5xx (three attempts with a one-second delay), and reports the WiGLE transaction ID and attempt count. It does not retry other HTTP errors, so accidental duplicate submissions are avoided as far as WiGLE's non-idempotent upload endpoint permits. WiGLE currently documents a 180 MiB file limit and a maximum of 200 archive members; this client uploads a single CSV and does not archive files.
+Upload cannot happen without `--confirm`. The client posts multipart form data to WiGLE's `/api/v2/file/upload` with HTTP Basic auth, retries only transport failures and HTTP 429/5xx (three attempts, one-second delay), and reports the transaction ID and attempt count. It does not retry other HTTP errors, so accidental duplicate submissions are avoided as far as WiGLE's non-idempotent endpoint allows.
+
+**Getting captures out of Kismet:** in wardrive mode Kismet writes `.wiglecsv` files directly to `/var/lib/kismet/logs/`, ready for WiGLE with no conversion. Pulling them to the laptop over the control plane isn't implemented yet — see [Known gaps](#known-gaps). (Kismet also ships `kismetdb_to_wiglecsv` for converting a `.kismet` SQLite log, if you capture outside wardrive mode.)
+
+---
+
+## Security model, briefly
+
+- **One port on the wire.** `bottle-agent` listens only at `10.77.0.1:7443`, TLS 1.3, mutual auth, peer certificate fingerprint checked against a local pairing allowlist. The only other thing on `eth0` is dnsmasq's DHCP on UDP/67, configured with `port=0` so it serves no DNS.
+- **No remote shell.** The RPC surface is a fixed set of typed operations: status, provision, update, survey start/stop, event subscription, tunnel. Privileged work is a narrow list of host operations, not arbitrary commands.
+- **Keys live in the keychain.** The laptop's CA, client certificate, and private key are imported once and afterward loaded only from the OS credential store. The Pi holds no laptop private key. Nothing in the tunnel or WiGLE paths logs credentials.
+- **Destructive actions are confirmation-gated,** server-side as well as client-side, and provisioning backs up existing config before touching it.
+
+## Known gaps
+
+Honest list of what isn't done:
+
+- **Update is a stub.** `internal/agent.Handler.Update` returns `"update channel resolution is not implemented yet"`. `lifecycle.Updater` — digest verification, staged releases, atomic activation, health-check rollback — is written and tested, but there's no release-publishing/signing pipeline to resolve a (version, channel) pair into a signed manifest. The same gap is why `bootstrap-pi.sh` builds and pushes the binary from your laptop instead of being a `curl | bash` one-liner.
+- **Captures still have to be fetched by hand.** In wardrive mode Kismet writes `.wiglecsv` directly to `/var/lib/kismet/logs/`, so no conversion is needed — but there's no control-plane operation to pull those files to the laptop yet, and `bottle-tui wigle` currently reads only the portable JSON interchange, not a `.wiglecsv`. For now, copy the file off the Pi yourself and upload it through WiGLE's site.
+- **Hardware behavior is not covered by tests.** `internal/host` is unit-tested for *which* commands it builds, not their real effect — there's no Pi, radio, GPS, or systemd in CI, and the bootstrap shell scripts aren't unit-tested at all. Don't claim a hardware acceptance result until [docs/pi-provision-update-test.md](docs/pi-provision-update-test.md) has been run against a real, freshly set-up Pi.
+
+## Development
+
+```sh
+(cd bottle-agent && go test -race ./... && go vet ./...)
+(cd bottle-tui  && go test -race ./... && go vet ./... && go build ./...)
+```
+
+Tests cover provision idempotency and checkpoint recovery, update digest rejection and rollback, fixed-destination tunnel behavior and reconnect, live-event buffering/resync/redaction, WiGLE export and mocked upload, and the TUI's confirm/dispatch wiring. See [docs/integration-status.md](docs/integration-status.md) for the module-by-module map.

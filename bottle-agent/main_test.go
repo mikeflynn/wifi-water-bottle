@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/siteconfig"
 )
 
 func testPaths(t *testing.T) paths {
@@ -157,3 +159,86 @@ func TestRunServiceCommandRejectsExtraArgs(t *testing.T) {
 		t.Fatalf("expected an error for unexpected arguments")
 	}
 }
+
+func TestDoConfigureWritesKismetConfigAndReportsCredentials(t *testing.T) {
+	root := t.TempDir()
+	netClass := filepath.Join(root, "sys", "class", "net")
+	device := filepath.Join(root, "sys", "devices", "platform", "usb1", "net", "wlan1")
+	if err := os.MkdirAll(filepath.Join(device, "wireless"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(netClass, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(device, filepath.Join(netClass, "wlan1")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := siteconfig.Config{
+		SitePath:     filepath.Join(root, "kismet_site.conf"),
+		DropInPath:   filepath.Join(root, "dropin.conf"),
+		LogDir:       filepath.Join(root, "logs"),
+		NetClassRoot: netClass,
+		KismetBinary: "/usr/bin/kismet",
+		Runner:       nopRunner{},
+		NewPassword:  func() (string, error) { return "s3cret", nil },
+	}
+	var out bytes.Buffer
+
+	result, err := doConfigure(context.Background(), cfg, &out)
+	if err != nil {
+		t.Fatalf("doConfigure() error = %v", err)
+	}
+
+	if len(result.Interfaces) != 1 || result.Interfaces[0] != "wlan1" || result.Password != "s3cret" {
+		t.Errorf("result = %#v", result)
+	}
+	if _, err := os.Stat(cfg.SitePath); err != nil {
+		t.Errorf("site config not written: %v", err)
+	}
+	for _, want := range []string{"wlan1", "s3cret", siteconfig.Username} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestDoConfigureReportsAPreservedConfig(t *testing.T) {
+	root := t.TempDir()
+	netClass := filepath.Join(root, "sys", "class", "net")
+	device := filepath.Join(root, "sys", "devices", "platform", "usb1", "net", "wlan1")
+	if err := os.MkdirAll(filepath.Join(device, "wireless"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(netClass, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(device, filepath.Join(netClass, "wlan1")); err != nil {
+		t.Fatal(err)
+	}
+	sitePath := filepath.Join(root, "kismet_site.conf")
+	if err := os.WriteFile(sitePath, []byte("source=wlan0:type=linuxwifi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := siteconfig.Config{
+		SitePath:     sitePath,
+		DropInPath:   filepath.Join(root, "dropin.conf"),
+		LogDir:       filepath.Join(root, "logs"),
+		NetClassRoot: netClass,
+		KismetBinary: "/usr/bin/kismet",
+		Runner:       nopRunner{},
+		NewPassword:  siteconfig.GeneratePassword,
+	}
+	var out bytes.Buffer
+
+	if _, err := doConfigure(context.Background(), cfg, &out); err != nil {
+		t.Fatalf("doConfigure() error = %v", err)
+	}
+
+	if !strings.Contains(strings.ToLower(out.String()), "preserved") {
+		t.Errorf("output does not tell the operator their config was left alone:\n%s", out.String())
+	}
+}
+
+type nopRunner struct{}
+
+func (nopRunner) Run(context.Context, string) error { return nil }

@@ -36,6 +36,17 @@ type Handler struct {
 
 	mu          sync.Mutex
 	surveyState string
+	// kismetCredentials is read on every Status call rather than cached, so
+	// provisioning a Pi mid-session surfaces the new login without a restart.
+	kismetCredentials func() (username, password string)
+}
+
+// SetKismetCredentials installs the source of the Kismet web login reported
+// by Status. Without it, Status simply reports no credentials.
+func (h *Handler) SetKismetCredentials(read func() (string, string)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.kismetCredentials = read
 }
 
 func New(provisioner *lifecycle.Provisioner, runner Runner, bus *eventbus.Bus) *Handler {
@@ -45,8 +56,13 @@ func New(provisioner *lifecycle.Provisioner, runner Runner, bus *eventbus.Bus) *
 func (h *Handler) Status(context.Context) (controlplane.Status, error) {
 	h.mu.Lock()
 	survey := h.surveyState
+	read := h.kismetCredentials
 	h.mu.Unlock()
-	return controlplane.Status{Ready: true, Survey: survey, Message: "bottle-agent running"}, nil
+	status := controlplane.Status{Ready: true, Survey: survey, Message: "bottle-agent running"}
+	if read != nil {
+		status.KismetUsername, status.KismetPassword = read()
+	}
+	return status, nil
 }
 
 type provisionPayload struct{ RequestID string }
