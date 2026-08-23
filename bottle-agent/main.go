@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/agent"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
@@ -156,6 +157,7 @@ func startService(p paths) (*controlplane.Server, error) {
 	handler.SetKismetCredentials(func() (string, string) {
 		return siteconfig.ReadCredentials(siteconfig.DefaultConfig(nil).SitePath)
 	})
+	handler.SetCaptureStore(captures.Store{Dir: siteconfig.DefaultConfig(nil).LogDir})
 
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {

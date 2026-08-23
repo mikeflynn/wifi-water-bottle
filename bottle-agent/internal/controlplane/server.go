@@ -3,6 +3,7 @@ package controlplane
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/tunnel"
 )
@@ -52,6 +54,8 @@ type Handler interface {
 	Update(context.Context, json.RawMessage, bool) (lifecycle.Job, error)
 	Survey(context.Context, bool, bool) error
 	Events(context.Context, uint64) (<-chan Event, error)
+	Captures(context.Context) ([]captures.File, error)
+	CaptureOpen(context.Context, string) (io.ReadCloser, captures.File, error)
 }
 
 type PairingStore struct {
@@ -228,6 +232,35 @@ func (s *Server) handle(conn net.Conn) {
 			_ = s.tunnel.Serve(context.Background(), stream)
 			return
 		}
+		if req.Op == "capture_fetch" {
+			var request struct {
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(req.Payload, &request); err != nil {
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "decode capture request"})
+				return
+			}
+			reader, file, err := s.handler.CaptureOpen(context.Background(), request.Name)
+			if err != nil {
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: err.Error()})
+				return
+			}
+			defer reader.Close()
+
+			// The digest goes in the header because after the raw switch
+			// there is no channel left to report an error on.
+			payload, sum, err := hashedCapture(reader, file.SizeBytes)
+			if err != nil {
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: err.Error()})
+				return
+			}
+			header, _ := json.Marshal(BlobHeader{Name: file.Name, SizeBytes: file.SizeBytes, SHA256: sum})
+			if err := enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: header}); err != nil {
+				return
+			}
+			_ = SendBlob(conn, bytes.NewReader(payload), file.SizeBytes)
+			return
+		}
 		if s.dispatch(context.Background(), enc, req) {
 			return
 		}
@@ -264,6 +297,8 @@ func (s *Server) dispatch(ctx context.Context, enc *safeEncoder, req wireMessage
 			return false
 		}
 		reply(nil, s.handler.Survey(ctx, req.Op == "survey_start", req.Confirm))
+	case "capture_list":
+		reply(s.handler.Captures(ctx))
 	case "events_subscribe":
 		events, err := s.handler.Events(ctx, req.LastSequence)
 		if err != nil {
@@ -284,6 +319,20 @@ func (s *Server) dispatch(ctx context.Context, enc *safeEncoder, req wireMessage
 		reply(nil, fmt.Errorf("unsupported typed operation %q", req.Op))
 	}
 	return false
+}
+// hashedCapture reads a capture into memory so its digest can be sent in the
+// header before the bytes. Capture files are tens of megabytes at most; the
+// alternative is reading the file twice and risking a change between passes.
+func hashedCapture(reader io.Reader, size int64) ([]byte, string, error) {
+	payload, err := io.ReadAll(io.LimitReader(reader, size))
+	if err != nil {
+		return nil, "", fmt.Errorf("read capture: %w", err)
+	}
+	if int64(len(payload)) != size {
+		return nil, "", fmt.Errorf("read capture: %w", ErrBlobShortRead)
+	}
+	sum := sha256.Sum256(payload)
+	return payload, hex.EncodeToString(sum[:]), nil
 }
 func writeMessage(conn net.Conn, m wireMessage) { _ = json.NewEncoder(conn).Encode(m) }
 func certificateID(conn net.Conn) string {

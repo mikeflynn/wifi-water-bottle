@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 )
@@ -195,5 +198,43 @@ func TestStatusOmitsKismetCredentialsBeforeConfiguration(t *testing.T) {
 	}
 	if status.KismetUsername != "" || status.KismetPassword != "" {
 		t.Errorf("status = %#v, want empty credentials on an unconfigured Pi", status)
+	}
+}
+
+func TestCapturesListsFromTheConfiguredStore(t *testing.T) {
+	h, _, _ := newHandler()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Kismet-1.wiglecsv"), []byte("rows"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.SetCaptureStore(captures.Store{Dir: dir})
+
+	files, err := h.Captures(context.Background())
+	if err != nil {
+		t.Fatalf("Captures() error = %v", err)
+	}
+	if len(files) != 1 || files[0].Name != "Kismet-1.wiglecsv" {
+		t.Fatalf("Captures() = %#v", files)
+	}
+}
+
+func TestCapturesIsEmptyBeforeAStoreIsConfigured(t *testing.T) {
+	h, _, _ := newHandler()
+
+	files, err := h.Captures(context.Background())
+	if err != nil {
+		t.Fatalf("Captures() error = %v", err)
+	}
+	if len(files) != 0 {
+		t.Errorf("Captures() = %#v, want empty", files)
+	}
+}
+
+func TestCaptureOpenRefusesAnUnlistedName(t *testing.T) {
+	h, _, _ := newHandler()
+	h.SetCaptureStore(captures.Store{Dir: t.TempDir()})
+
+	if _, _, err := h.CaptureOpen(context.Background(), "../etc/shadow"); err == nil {
+		t.Error("CaptureOpen() error = nil, want a rejection")
 	}
 }

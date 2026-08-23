@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
@@ -39,6 +41,10 @@ type Handler struct {
 	// kismetCredentials is read on every Status call rather than cached, so
 	// provisioning a Pi mid-session surfaces the new login without a restart.
 	kismetCredentials func() (username, password string)
+	// captureStore is the Kismet log directory this agent serves files from.
+	// Zero value means "not configured yet", which lists as empty rather than
+	// erroring: a Pi that has never surveyed is a normal state.
+	captureStore captures.Store
 }
 
 // SetKismetCredentials installs the source of the Kismet web login reported
@@ -110,6 +116,33 @@ func (h *Handler) Survey(ctx context.Context, start bool, confirm bool) error {
 
 func (h *Handler) Events(ctx context.Context, lastSequence uint64) (<-chan controlplane.Event, error) {
 	return h.bus.Subscribe(ctx, lastSequence)
+}
+
+// SetCaptureStore installs the directory captures are listed and served from.
+func (h *Handler) SetCaptureStore(store captures.Store) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.captureStore = store
+}
+
+func (h *Handler) Captures(context.Context) ([]captures.File, error) {
+	h.mu.Lock()
+	store := h.captureStore
+	h.mu.Unlock()
+	if store.Dir == "" {
+		return nil, nil
+	}
+	return store.List()
+}
+
+func (h *Handler) CaptureOpen(_ context.Context, name string) (io.ReadCloser, captures.File, error) {
+	h.mu.Lock()
+	store := h.captureStore
+	h.mu.Unlock()
+	if store.Dir == "" {
+		return nil, captures.File{}, errors.New("no capture directory is configured")
+	}
+	return store.Open(name)
 }
 
 func (h *Handler) publishJob(kind, requestID string, job lifecycle.Job, err error) {

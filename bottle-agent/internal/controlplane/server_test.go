@@ -5,9 +5,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 )
 
@@ -74,7 +78,10 @@ func TestDispatchReportsHistoryGapAsResyncRequired(t *testing.T) {
 	}
 }
 
-type fakeHandler struct{}
+type fakeHandler struct {
+	captures    []captures.File
+	captureBody string
+}
 type gapHandler struct{ fakeHandler }
 
 func (fakeHandler) Status(context.Context) (Status, error) { return Status{}, nil }
@@ -90,4 +97,12 @@ func (fakeHandler) Events(context.Context, uint64) (<-chan Event, error) {
 }
 func (gapHandler) Events(context.Context, uint64) (<-chan Event, error) {
 	return nil, ErrEventHistoryGap
+}
+func (h fakeHandler) Captures(context.Context) ([]captures.File, error) { return h.captures, nil }
+func (h fakeHandler) CaptureOpen(_ context.Context, name string) (io.ReadCloser, captures.File, error) {
+	if h.captureBody == "" {
+		return nil, captures.File{}, errors.New("no such capture")
+	}
+	file := captures.File{Name: name, SizeBytes: int64(len(h.captureBody))}
+	return io.NopCloser(strings.NewReader(h.captureBody)), file, nil
 }
