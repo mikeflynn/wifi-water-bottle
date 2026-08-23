@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -70,6 +71,30 @@ func DecodeRecords(in io.Reader) ([]Record, error) {
 		return nil, fmt.Errorf("decode capture records: %w", err)
 	}
 	return records, nil
+}
+
+// IsCSVInput reports whether a path is an already-formed WiGLE CSV, as Kismet
+// writes directly in wardrive mode, rather than the portable JSON interchange.
+func IsCSVInput(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".wiglecsv")
+}
+
+// ReadCSV passes an existing WiGLE CSV through unmodified and reports how many
+// observation rows it carries. Rewriting it would risk changing values Kismet
+// already formatted correctly; the count exists so upload can refuse an empty
+// capture the same way the JSON path does.
+func ReadCSV(r io.Reader) ([]byte, int, error) {
+	payload, err := io.ReadAll(r)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read WiGLE CSV: %w", err)
+	}
+	lines := strings.Split(strings.TrimRight(string(payload), "\n"), "\n")
+	// Line 1 is the WigleWifi version preamble, line 2 the column header.
+	rows := len(lines) - 2
+	if rows < 1 {
+		return nil, 0, errors.New("WiGLE CSV contains no observation rows")
+	}
+	return payload, rows, nil
 }
 
 func Preview(records []Record) PreviewResult {

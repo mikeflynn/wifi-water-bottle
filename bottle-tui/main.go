@@ -52,6 +52,14 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
+		_, rows, isCSV, err := csvPayload(input)
+		if err != nil {
+			return err
+		}
+		if isCSV {
+			fmt.Fprintf(out, "%s: %d observation row(s), already WiGLE CSV\n", input, rows)
+			return nil
+		}
 		_, preview, err := loadPreview(input)
 		if err != nil {
 			return err
@@ -68,6 +76,17 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 		}
 		if *input == "" || *output == "" {
 			return errors.New("export requires --input and --output")
+		}
+		csvBytes, rows, isCSV, err := csvPayload(*input)
+		if err != nil {
+			return err
+		}
+		if isCSV {
+			if err := os.WriteFile(*output, csvBytes, 0o644); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Copied %d observation row(s) to %s (already WiGLE CSV)\n", rows, *output)
+			return nil
 		}
 		_, preview, err := loadPreview(*input)
 		if err != nil {
@@ -97,6 +116,22 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 		}
 		if *input == "" {
 			return errors.New("upload requires --input")
+		}
+		csvBytes, rows, isCSV, err := csvPayload(*input)
+		if err != nil {
+			return err
+		}
+		if isCSV {
+			fmt.Fprintf(out, "%s: %d observation row(s), already WiGLE CSV\n", *input, rows)
+			if !*confirm {
+				return wigle.ErrConfirmationRequired
+			}
+			result, err := (wigle.Uploader{Credentials: wigle.KeyringStore{}}).Upload(context.Background(), filepath.Base(*input), csvBytes, true)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "WiGLE upload accepted: transaction=%s attempts=%d\n", result.TransactionID, result.Attempts)
+			return nil
 		}
 		_, preview, err := loadPreview(*input)
 		if err != nil {
@@ -347,6 +382,20 @@ func parseInput(args []string) (string, error) {
 		return "", errors.New("preview requires --input")
 	}
 	return *input, nil
+}
+// csvPayload loads an input that is already WiGLE CSV. Returns ok=false for
+// the portable JSON interchange, which continues down the existing path.
+func csvPayload(input string) (payload []byte, rows int, ok bool, err error) {
+	if !wigle.IsCSVInput(input) {
+		return nil, 0, false, nil
+	}
+	file, err := os.Open(input)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	defer file.Close()
+	payload, rows, err = wigle.ReadCSV(file)
+	return payload, rows, true, err
 }
 func loadPreview(path string) ([]wigle.Record, wigle.PreviewResult, error) {
 	file, err := os.Open(path)

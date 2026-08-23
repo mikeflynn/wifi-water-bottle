@@ -12,6 +12,33 @@ import (
 	"time"
 )
 
+func TestReadCSVCountsDataRows(t *testing.T) {
+	csv := "WigleWifi-1.6,appRelease=0.1.0\nMAC,SSID,AuthMode\nde:ad:be:ef:00:01,example,[WPA2]\n"
+
+	payload, rows, err := ReadCSV(strings.NewReader(csv))
+	if err != nil {
+		t.Fatalf("ReadCSV() error = %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("rows = %d, want 1 (header lines are not observations)", rows)
+	}
+	if string(payload) != csv {
+		t.Error("ReadCSV() must pass the file through unmodified")
+	}
+}
+
+func TestReadCSVRejectsAFileWithNoObservations(t *testing.T) {
+	if _, _, err := ReadCSV(strings.NewReader("WigleWifi-1.6\nMAC,SSID,AuthMode\n")); err == nil {
+		t.Error("ReadCSV() error = nil, want an error for a capture with no rows")
+	}
+}
+
+func TestIsCSVInputRecognisesTheExtension(t *testing.T) {
+	if !IsCSVInput("Kismet-1.wiglecsv") || IsCSVInput("capture.json") {
+		t.Error("IsCSVInput() must select on the .wiglecsv extension")
+	}
+}
+
 func validRecord() Record {
 	return Record{
 		BSSID:     "AA:BB:CC:DD:EE:FF",
