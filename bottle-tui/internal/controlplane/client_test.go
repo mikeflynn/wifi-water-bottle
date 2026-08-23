@@ -213,3 +213,65 @@ func TestFetchCaptureRejectsATamperedStream(t *testing.T) {
 		t.Fatalf("FetchCapture() error = %v, want ErrBlobDigestMismatch", err)
 	}
 }
+
+// TestFetchCaptureDoesNotBlockConcurrentStatus pins down that FetchCapture
+// does not hold c.mu for the lifetime of the transfer. The fake Pi sends the
+// capture_fetch header and then withholds the blob bytes until the test
+// closes unblock, so FetchCapture is provably still in flight (blocked
+// inside ReceiveBlob's read) for as long as unblock is closed. If the lock
+// were reinstated, a concurrent Status call would queue behind that block
+// and the select below would hit its timeout branch instead of completing.
+func TestFetchCaptureDoesNotBlockConcurrentStatus(t *testing.T) {
+	const body = "hello"
+	unblock := make(chan struct{})
+	headerSent := make(chan struct{})
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		switch req.Op {
+		case "capture_fetch":
+			header, _ := json.Marshal(BlobHeader{Name: "x.wiglecsv", SizeBytes: int64(len(body)), SHA256: digestOf([]byte(body))})
+			_ = writeBlobResponse(conn, wireMessage{Type: "response", ID: req.ID, OK: true, Payload: header})
+			close(headerSent)
+			<-unblock
+			_, _ = conn.Write([]byte(body))
+		case "status":
+			payload, _ := json.Marshal(Status{Ready: true})
+			_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: payload})
+		}
+	})
+	defer srv.Close()
+
+	fetchDone := make(chan error, 1)
+	go func() {
+		var got bytes.Buffer
+		_, err := srv.client.FetchCapture(context.Background(), "x.wiglecsv", &got)
+		fetchDone <- err
+	}()
+
+	// Wait for proof the fetch is mid-transfer (header sent, blob bytes
+	// withheld) rather than racing a sleep against it.
+	select {
+	case <-headerSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fake Pi never received the capture_fetch request")
+	}
+
+	statusDone := make(chan error, 1)
+	go func() {
+		_, err := srv.client.Status(context.Background())
+		statusDone <- err
+	}()
+
+	select {
+	case err := <-statusDone:
+		if err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Status() blocked behind an in-flight FetchCapture")
+	}
+
+	close(unblock)
+	if err := <-fetchDone; err != nil {
+		t.Fatalf("FetchCapture() error = %v", err)
+	}
+}

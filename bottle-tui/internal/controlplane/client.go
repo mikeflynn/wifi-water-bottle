@@ -279,9 +279,19 @@ func (c *Client) Captures(ctx context.Context) ([]Capture, error) {
 // FetchCapture streams one capture into dst, verifying the digest the Pi
 // declared in the header. The connection is consumed by the transfer, which
 // is why this opens its own rather than reusing request().
+//
+// Deliberately does not take c.mu: unlike request(), which shares one
+// in-flight connection guarded by the lock, open() dials a fresh TLS
+// connection per call and c.tlsConfig is never mutated after construction,
+// so there is no shared mutable state here for the lock to protect — only
+// unrelated calls to serialise, which would otherwise let a large capture
+// download freeze status polling (and everything else) for its duration.
+//
+// ReceiveBlob streams into dst while hashing, so a non-nil error here means
+// dst has already received some (tampered or truncated) bytes — treat dst
+// as poisoned on error. Callers should write to a temporary destination and
+// only promote it to the final path once FetchCapture returns nil.
 func (c *Client) FetchCapture(ctx context.Context, name string, dst io.Writer) (BlobHeader, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	r, err := c.open(ctx)
 	if err != nil {
 		return BlobHeader{}, err
