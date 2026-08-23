@@ -177,6 +177,14 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 }
 
+func dialControlPlane(ctx context.Context) (*controlplane.Client, error) {
+	credentials, err := (controlplane.KeyringStore{}).Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return controlplane.NewClient(controlplane.PiAddress, credentials)
+}
+
 func runControl(args []string, out, errOut io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: bottle-tui control <profile|status|provision|update|survey|tunnel>")
@@ -222,11 +230,80 @@ func runControl(args []string, out, errOut io.Writer) error {
 		fmt.Fprintln(out, "Control-plane profile stored in the operating-system credential store.")
 		return nil
 	}
-	credentials, err := (controlplane.KeyringStore{}).Load(context.Background())
-	if err != nil {
-		return err
+	if args[0] == "captures" {
+		if len(args) < 2 {
+			return errors.New("usage: bottle-tui control captures <list|fetch> ...")
+		}
+		switch args[1] {
+		case "list":
+			client, err := dialControlPlane(context.Background())
+			if err != nil {
+				return err
+			}
+			files, err := client.Captures(context.Background())
+			if err != nil {
+				return err
+			}
+			if len(files) == 0 {
+				fmt.Fprintln(out, "no captures on the Pi yet")
+				return nil
+			}
+			for _, f := range files {
+				fmt.Fprintf(out, "%s\t%d bytes\t%s\n", f.Name, f.SizeBytes, f.ModifiedAt.Format(time.RFC3339))
+			}
+			return nil
+		case "fetch":
+			fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
+			fs.SetOutput(errOut)
+			name := fs.String("name", "", "capture file name, as reported by `captures list`")
+			outDir := fs.String("out", "", "destination directory (default ~/bottle-captures)")
+			if err := fs.Parse(args[2:]); err != nil {
+				return err
+			}
+			if *name == "" {
+				return errors.New("fetch requires --name (see `control captures list`)")
+			}
+			client, err := dialControlPlane(context.Background())
+			if err != nil {
+				return err
+			}
+			dir := *outDir
+			if dir == "" {
+				home, err := os.UserHomeDir()
+				if err != nil {
+					return err
+				}
+				dir = filepath.Join(home, "bottle-captures")
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return err
+			}
+			// Temp file first: a failed digest check must never leave a
+			// partial capture where a later upload would find it.
+			temp, err := os.CreateTemp(dir, ".partial-*")
+			if err != nil {
+				return err
+			}
+			defer os.Remove(temp.Name())
+			header, err := client.FetchCapture(context.Background(), *name, temp)
+			if err != nil {
+				temp.Close()
+				return err
+			}
+			if err := temp.Close(); err != nil {
+				return err
+			}
+			final := filepath.Join(dir, filepath.Base(*name))
+			if err := os.Rename(temp.Name(), final); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Fetched %s (%d bytes, sha256 %s verified)\n", final, header.SizeBytes, header.SHA256)
+			return nil
+		default:
+			return fmt.Errorf("unsupported captures subcommand %q", args[1])
+		}
 	}
-	client, err := controlplane.NewClient(controlplane.PiAddress, credentials)
+	client, err := dialControlPlane(context.Background())
 	if err != nil {
 		return err
 	}

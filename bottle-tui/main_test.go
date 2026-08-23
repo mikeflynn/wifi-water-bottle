@@ -64,3 +64,18 @@ func TestWigleUploadCSVInputRefusesWithoutConfirm(t *testing.T) {
 		t.Fatalf("upload without --confirm must never reach the network path, got output: %s", out.String())
 	}
 }
+
+func TestControlCapturesRequiresASubcommand(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := run([]string{"control", "captures"}, strings.NewReader(""), &out, &errOut); err == nil {
+		t.Fatal("expected an error listing the captures subcommands")
+	}
+}
+
+func TestControlCapturesFetchRequiresAName(t *testing.T) {
+	var out, errOut bytes.Buffer
+	err := run([]string{"control", "captures", "fetch"}, strings.NewReader(""), &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--name") {
+		t.Fatalf("error = %v, want it to demand --name", err)
+	}
+}
