@@ -133,6 +133,22 @@ type safeEncoder struct {
 
 func (e *safeEncoder) Encode(v any) error { e.mu.Lock(); defer e.mu.Unlock(); return e.enc.Encode(v) }
 
+// encodeNoNewline writes v as JSON with no trailing delimiter. It exists for
+// responses that immediately hand the connection off to a raw byte stream
+// (capture_fetch's blob): json.Encoder.Encode always appends a newline after
+// the value, and that stray byte would land in front of the blob on the
+// wire, shifting every byte the receiver reads by one.
+func (e *safeEncoder) encodeNoNewline(v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, err = e.conn.Write(data)
+	return err
+}
+
 type bufferedConn struct {
 	net.Conn
 	reader *bufio.Reader
@@ -255,7 +271,7 @@ func (s *Server) handle(conn net.Conn) {
 				return
 			}
 			header, _ := json.Marshal(BlobHeader{Name: file.Name, SizeBytes: file.SizeBytes, SHA256: sum})
-			if err := enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: header}); err != nil {
+			if err := enc.encodeNoNewline(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: header}); err != nil {
 				return
 			}
 			_ = SendBlob(conn, bytes.NewReader(payload), file.SizeBytes)
