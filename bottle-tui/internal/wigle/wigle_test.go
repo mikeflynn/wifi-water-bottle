@@ -33,6 +33,65 @@ func TestReadCSVRejectsAFileWithNoObservations(t *testing.T) {
 	}
 }
 
+func TestReadCSVCRLFEmptyCaptureIsRejected(t *testing.T) {
+	// Preamble + header + a trailing blank line, all CRLF-terminated: no
+	// observation rows. strings.TrimRight(payload, "\n") alone leaves a
+	// dangling "\r" element after the split, which used to make rows come
+	// out 1 instead of 0 and let an empty capture through the guard.
+	if _, _, err := ReadCSV(strings.NewReader("WigleWifi-1.6\r\nMAC,SSID,AuthMode\r\n\r\n")); err == nil {
+		t.Error("ReadCSV() error = nil, want an error for a CRLF capture with no rows")
+	}
+}
+
+func TestReadCSVCRLFCountsDataRows(t *testing.T) {
+	csv := "WigleWifi-1.6,appRelease=0.1.0\r\nMAC,SSID,AuthMode\r\nde:ad:be:ef:00:01,example,[WPA2]\r\n"
+
+	payload, rows, err := ReadCSV(strings.NewReader(csv))
+	if err != nil {
+		t.Fatalf("ReadCSV() error = %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("rows = %d, want 1 for a CRLF file with one observation row", rows)
+	}
+	if string(payload) != csv {
+		t.Error("ReadCSV() must pass the CRLF file through unmodified")
+	}
+}
+
+func TestReadCSVNoTrailingNewlineCountsDataRows(t *testing.T) {
+	csv := "WigleWifi-1.6,appRelease=0.1.0\nMAC,SSID,AuthMode\nde:ad:be:ef:00:01,example,[WPA2]"
+
+	_, rows, err := ReadCSV(strings.NewReader(csv))
+	if err != nil {
+		t.Fatalf("ReadCSV() error = %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("rows = %d, want 1 when the file has no trailing newline", rows)
+	}
+}
+
+func TestReadCSVTrailingBlankLineCountsDataRows(t *testing.T) {
+	csv := "WigleWifi-1.6,appRelease=0.1.0\nMAC,SSID,AuthMode\nde:ad:be:ef:00:01,example,[WPA2]\n\n"
+
+	_, rows, err := ReadCSV(strings.NewReader(csv))
+	if err != nil {
+		t.Fatalf("ReadCSV() error = %v", err)
+	}
+	if rows != 1 {
+		t.Errorf("rows = %d, want 1 when the file has a trailing blank line", rows)
+	}
+}
+
+func TestReadCSVRejectsFileMissingWigleWifiPreamble(t *testing.T) {
+	_, _, err := ReadCSV(strings.NewReader(`[{"bssid":"aa:bb:cc:dd:ee:ff"}]`))
+	if err == nil {
+		t.Fatal("ReadCSV() error = nil, want an error for a file mislabelled as WiGLE CSV")
+	}
+	if !strings.Contains(err.Error(), "WigleWifi") {
+		t.Errorf("ReadCSV() error = %q, want it to name the expected WigleWifi preamble", err.Error())
+	}
+}
+
 func TestIsCSVInputRecognisesTheExtension(t *testing.T) {
 	if !IsCSVInput("Kismet-1.wiglecsv") || IsCSVInput("capture.json") {
 		t.Error("IsCSVInput() must select on the .wiglecsv extension")

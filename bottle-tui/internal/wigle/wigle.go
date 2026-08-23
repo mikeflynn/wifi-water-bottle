@@ -88,7 +88,18 @@ func ReadCSV(r io.Reader) ([]byte, int, error) {
 	if err != nil {
 		return nil, 0, fmt.Errorf("read WiGLE CSV: %w", err)
 	}
-	lines := strings.Split(strings.TrimRight(string(payload), "\n"), "\n")
+	if !bytes.HasPrefix(payload, []byte("WigleWifi")) {
+		return nil, 0, errors.New(`file does not look like a WiGLE CSV: expected it to start with "WigleWifi"`)
+	}
+	// Normalize CRLF to LF before counting so a "\r" left over from
+	// TrimRight (which only strips "\n") can't produce a phantom line and
+	// let an empty capture slip past the guard below.
+	normalized := strings.ReplaceAll(string(payload), "\r\n", "\n")
+	trimmed := strings.TrimRight(normalized, "\n")
+	var lines []string
+	if trimmed != "" {
+		lines = strings.Split(trimmed, "\n")
+	}
 	// Line 1 is the WigleWifi version preamble, line 2 the column header.
 	rows := len(lines) - 2
 	if rows < 1 {

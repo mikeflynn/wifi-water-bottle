@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/model"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/wigle"
 )
 
 func TestRenderLiveLogsRedactsPayloadAndReportsHistoryGap(t *testing.T) {
@@ -36,5 +40,27 @@ func TestRenderLiveLogsRedactsPayloadAndReportsHistoryGap(t *testing.T) {
 	}
 	if !strings.Contains(got, model.KindHistoryGap) {
 		t.Fatalf("live log did not surface history gap: %s", got)
+	}
+}
+
+// TestWigleUploadCSVInputRefusesWithoutConfirm pins the --confirm gate on the
+// .wiglecsv pass-through path. It must never reach network code: if a future
+// change reorders the branch so Upload runs before the confirm check, this
+// test should fail rather than silently attempting a real WiGLE upload.
+func TestWigleUploadCSVInputRefusesWithoutConfirm(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "Kismet-1.wiglecsv")
+	csv := "WigleWifi-1.6,appRelease=0.1.0\nMAC,SSID,AuthMode\nde:ad:be:ef:00:01,example,[WPA2]\n"
+	if err := os.WriteFile(input, []byte(csv), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	err := run([]string{"wigle", "upload", "--input", input}, strings.NewReader(""), &out, &errOut)
+	if !errors.Is(err, wigle.ErrConfirmationRequired) {
+		t.Fatalf("run() error = %v, want wigle.ErrConfirmationRequired", err)
+	}
+	if strings.Contains(out.String(), "transaction=") {
+		t.Fatalf("upload without --confirm must never reach the network path, got output: %s", out.String())
 	}
 }
