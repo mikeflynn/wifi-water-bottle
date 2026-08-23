@@ -16,6 +16,7 @@ import (
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/tunnel"
 )
 
 func TestPairingRequiresPhysicalWindowAndPersistsAllowlist(t *testing.T) {
@@ -94,8 +95,9 @@ type testConnection struct {
 // with the pki package (the same one bottle-agent's own setup step uses),
 // dials in with the client certificate, and performs the hello/hello_ack
 // exchange so the returned connection is ready for the test to send typed
-// requests on.
-func newTestConnection(t *testing.T, handler Handler) (*testConnection, func()) {
+// requests on. relay may be nil; when set, it is wired in as the Kismet
+// tunnel before the listener starts accepting.
+func newTestConnection(t *testing.T, handler Handler, relay *tunnel.Server) (*testConnection, func()) {
 	t.Helper()
 
 	ca, err := pki.NewCA("test-ca", time.Hour)
@@ -148,6 +150,9 @@ func newTestConnection(t *testing.T, handler Handler) (*testConnection, func()) 
 	if err != nil {
 		t.Fatalf("NewServer() error = %v", err)
 	}
+	if relay != nil {
+		s.SetKismetTunnel(relay)
+	}
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", serverTLSConfig)
 	if err != nil {
 		t.Fatalf("tls.Listen() error = %v", err)
@@ -191,7 +196,7 @@ func newTestConnection(t *testing.T, handler Handler) (*testConnection, func()) 
 
 func TestCaptureFetchStreamsBytesAfterTheHeader(t *testing.T) {
 	body := "BSSID,SSID\nde:ad:be:ef:00:01,example\n"
-	client, cleanup := newTestConnection(t, &fakeHandler{captureBody: body})
+	client, cleanup := newTestConnection(t, &fakeHandler{captureBody: body}, nil)
 	defer cleanup()
 
 	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "fetch-1",
@@ -227,7 +232,7 @@ func TestCaptureFetchStreamsBytesAfterTheHeader(t *testing.T) {
 }
 
 func TestCaptureFetchRejectsAnUnknownName(t *testing.T) {
-	client, cleanup := newTestConnection(t, &fakeHandler{})
+	client, cleanup := newTestConnection(t, &fakeHandler{}, nil)
 	defer cleanup()
 
 	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "fetch-2",
@@ -241,6 +246,77 @@ func TestCaptureFetchRejectsAnUnknownName(t *testing.T) {
 	}
 	if response.OK {
 		t.Error("expected an error response for an unknown capture")
+	}
+}
+
+// TestTunnelForwardsBrowserBytesToKismetUnaltered drives the real "tunnel"
+// wire op against a loopback Kismet fixture. The Pi's server decodes the
+// tunnel-select request with a json.Decoder that pulls whatever is
+// available on the socket into its own internal buffer in one read; if the
+// client's tunnel-select request and the browser's first bytes land in that
+// same read — which TCP is free to do, request and browser bytes both come
+// from the same client connection, and nothing in the wire format forbids
+// it — an ordinary trailing newline after the request is indistinguishable
+// from data and gets silently absorbed along with however many browser
+// bytes rode in with it, never reaching the raw stream the server later
+// hands to the Kismet relay. Framing must be unambiguous independent of
+// timing, so the request is written raw, with no trailing newline, exactly
+// as bottle-tui/internal/tunnel/mtls.go now does for the same reason.
+func TestTunnelForwardsBrowserBytesToKismetUnaltered(t *testing.T) {
+	kismetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kismetLn.Close()
+
+	browserRequest := []byte("\nGET / HTTP/1.1\r\nHost: kismet\r\n\r\n")
+	received := make(chan []byte, 1)
+	go func() {
+		conn, err := kismetLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, len(browserRequest))
+		_, _ = io.ReadFull(conn, buf)
+		received <- buf
+	}()
+
+	relay, err := tunnel.NewServer(kismetLn.Addr().String(), net.Dial)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client, cleanup := newTestConnection(t, &fakeHandler{}, relay)
+	defer cleanup()
+
+	requestBytes, err := json.Marshal(wireMessage{Type: "request", Version: protocolVersion, ID: "tunnel-1", Op: "tunnel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Written in one Write call together with the browser's bytes, so the
+	// server's single refill read is guaranteed to see both at once — the
+	// same coalescing TCP is free to do on its own, made deterministic.
+	wire := append(append([]byte{}, requestBytes...), browserRequest...)
+	if _, err := client.conn.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+
+	var ack wireMessage
+	if err := client.dec.Decode(&ack); err != nil {
+		t.Fatalf("decode tunnel ack: %v", err)
+	}
+	if !ack.OK {
+		t.Fatalf("ack = %#v", ack)
+	}
+
+	select {
+	case got := <-received:
+		if !bytes.Equal(got, browserRequest) {
+			t.Fatalf("kismet received %q, want %q", got, browserRequest)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for kismet to receive the browser's bytes")
 	}
 }
 

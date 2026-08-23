@@ -242,10 +242,18 @@ func (s *Server) handle(conn net.Conn) {
 				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "Kismet tunnel is not configured"})
 				return
 			}
-			if err := enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true}); err != nil {
+			if err := enc.encodeNoNewline(wireMessage{Type: "response", ID: req.ID, OK: true}); err != nil {
 				return
 			}
-			_ = s.tunnel.Serve(context.Background(), stream)
+			// dec may have buffered ahead past the tunnel-select request: if
+			// the browser's first bytes landed in the same underlying read
+			// as the request (nothing about TCP framing rules that out),
+			// they are sitting in dec's own buffer, invisible to reader/
+			// stream unless recovered here — the same hazard ReceiveBlob's
+			// caller works around for capture_fetch, on the read side
+			// instead of the write side.
+			handoff := &bufferedConn{Conn: conn, reader: bufio.NewReader(io.MultiReader(dec.Buffered(), reader))}
+			_ = s.tunnel.Serve(context.Background(), handoff)
 			return
 		}
 		if req.Op == "capture_fetch" {
