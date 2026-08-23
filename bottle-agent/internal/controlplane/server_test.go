@@ -250,18 +250,32 @@ func TestCaptureFetchRejectsAnUnknownName(t *testing.T) {
 }
 
 // TestTunnelForwardsBrowserBytesToKismetUnaltered drives the real "tunnel"
-// wire op against a loopback Kismet fixture. The Pi's server decodes the
-// tunnel-select request with a json.Decoder that pulls whatever is
-// available on the socket into its own internal buffer in one read; if the
-// client's tunnel-select request and the browser's first bytes land in that
-// same read — which TCP is free to do, request and browser bytes both come
-// from the same client connection, and nothing in the wire format forbids
-// it — an ordinary trailing newline after the request is indistinguishable
-// from data and gets silently absorbed along with however many browser
-// bytes rode in with it, never reaching the raw stream the server later
-// hands to the Kismet relay. Framing must be unambiguous independent of
-// timing, so the request is written raw, with no trailing newline, exactly
-// as bottle-tui/internal/tunnel/mtls.go now does for the same reason.
+// wire op against a loopback Kismet fixture, in both directions.
+//
+// Read side (browser -> Kismet): the Pi's server decodes the tunnel-select
+// request with a json.Decoder that pulls whatever is available on the
+// socket into its own internal buffer in one read; if the client's
+// tunnel-select request and the browser's first bytes land in that same
+// read — which TCP is free to do, request and browser bytes both come from
+// the same client connection, and nothing in the wire format forbids it —
+// an ordinary trailing newline after the request is indistinguishable from
+// data and gets silently absorbed along with however many browser bytes
+// rode in with it, never reaching the raw stream the server later hands to
+// the Kismet relay. Framing must be unambiguous independent of timing, so
+// the request is written raw, with no trailing newline, exactly as
+// bottle-tui/internal/tunnel/mtls.go now does for the same reason. Forced
+// deterministically here by writing the request and the browser's bytes in
+// a single Write call.
+//
+// Write side (Kismet -> browser): the ack the Pi writes for the tunnel op
+// is the last framed message before the raw handoff too. If it carries
+// json.Encoder's ordinary trailing newline, that byte is indistinguishable
+// from the first byte of whatever Kismet sends back, and a client that
+// composes io.MultiReader(dec.Buffered(), conn) — the correct way to read
+// past a decoded response, per the capture_fetch test — would see it
+// prepended to Kismet's bytes. This pins that the ack is written with
+// encodeNoNewline, not Encode. The Kismet fixture's first byte is
+// deliberately "\n" so an off-by-one can't hide behind a coincidence.
 func TestTunnelForwardsBrowserBytesToKismetUnaltered(t *testing.T) {
 	kismetLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -270,6 +284,7 @@ func TestTunnelForwardsBrowserBytesToKismetUnaltered(t *testing.T) {
 	defer kismetLn.Close()
 
 	browserRequest := []byte("\nGET / HTTP/1.1\r\nHost: kismet\r\n\r\n")
+	kismetResponse := []byte("\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
 	received := make(chan []byte, 1)
 	go func() {
 		conn, err := kismetLn.Accept()
@@ -278,8 +293,11 @@ func TestTunnelForwardsBrowserBytesToKismetUnaltered(t *testing.T) {
 		}
 		defer conn.Close()
 		buf := make([]byte, len(browserRequest))
-		_, _ = io.ReadFull(conn, buf)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return
+		}
 		received <- buf
+		_, _ = conn.Write(kismetResponse)
 	}()
 
 	relay, err := tunnel.NewServer(kismetLn.Addr().String(), net.Dial)
@@ -317,6 +335,17 @@ func TestTunnelForwardsBrowserBytesToKismetUnaltered(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for kismet to receive the browser's bytes")
+	}
+
+	// Whatever the json.Decoder buffered ahead while decoding the ack must
+	// be recovered, exactly as the capture_fetch test does for the blob.
+	got := make([]byte, len(kismetResponse))
+	stream := io.MultiReader(client.dec.Buffered(), client.conn)
+	if _, err := io.ReadFull(stream, got); err != nil {
+		t.Fatalf("read Kismet's relayed bytes: %v", err)
+	}
+	if !bytes.Equal(got, kismetResponse) {
+		t.Fatalf("relayed bytes = %q, want %q", got, kismetResponse)
 	}
 }
 
