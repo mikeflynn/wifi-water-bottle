@@ -103,11 +103,13 @@ func (c *Client) open(ctx context.Context) (*rpcConn, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("TLS 1.3 mTLS handshake: %w", err)
 	}
-	return &rpcConn{conn: t, enc: json.NewEncoder(t), dec: json.NewDecoder(bufio.NewReader(t))}, nil
+	buf := bufio.NewReader(t)
+	return &rpcConn{conn: t, buf: buf, enc: json.NewEncoder(t), dec: json.NewDecoder(buf)}, nil
 }
 
 type rpcConn struct {
 	conn net.Conn
+	buf  *bufio.Reader
 	enc  *json.Encoder
 	dec  *json.Decoder
 }
@@ -117,7 +119,14 @@ func (r *rpcConn) close() { _ = r.conn.Close() }
 // blobReader composes anything the JSON decoder has already buffered with the
 // rest of the connection. Reading only from the connection would silently
 // drop the leading bytes of every blob.
-func (r *rpcConn) blobReader() io.Reader { return io.MultiReader(r.dec.Buffered(), r.conn) }
+//
+// It reads onward through r.buf, not r.conn directly: the bufio.Reader
+// wrapping the connection can itself hold up to 4 KiB read ahead of whatever
+// the decoder consumed, and reading past dec.Buffered() straight from conn
+// would skip those stranded bytes — dec.Buffered() only ever returns what the
+// decoder's own token scan has not yet used, not what the underlying
+// bufio.Reader pulled from the socket in the same Read.
+func (r *rpcConn) blobReader() io.Reader { return io.MultiReader(r.dec.Buffered(), r.buf) }
 
 func (r *rpcConn) call(ctx context.Context, msg wireMessage) (wireMessage, error) {
 	if err := r.enc.Encode(msg); err != nil {

@@ -275,3 +275,53 @@ func TestFetchCaptureDoesNotBlockConcurrentStatus(t *testing.T) {
 		t.Fatalf("FetchCapture() error = %v", err)
 	}
 }
+
+// TestFetchCaptureHandlesAHeaderAndLargeBlobWrittenInOneWrite pins down that
+// open() does not strand bytes inside a bufio.Reader that only the JSON
+// decoder holds a reference to. A fake Pi that writes the no-trailing-newline
+// header and a body far bigger than bufio's default 4 KiB buffer in a single
+// conn.Write forces most of the blob to land inside whatever buffer the
+// decoder reads through — exactly the scenario the real Pi normally avoids by
+// writing the header and the blob as two separate Writes, which is why this
+// bug was otherwise invisible to every other test in this file.
+func TestFetchCaptureHandlesAHeaderAndLargeBlobWrittenInOneWrite(t *testing.T) {
+	body := bytes.Repeat([]byte("capture-bytes-"), 2000) // far more than 4 KiB
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "capture_fetch" {
+			return
+		}
+		header, err := json.Marshal(wireMessage{
+			Type: "response", ID: req.ID, OK: true,
+			Payload: mustMarshal(t, BlobHeader{Name: "big.wiglecsv", SizeBytes: int64(len(body)), SHA256: digestOf(body)}),
+		})
+		if err != nil {
+			t.Errorf("marshal header: %v", err)
+			return
+		}
+		// One single Write carrying the header immediately followed by the
+		// full blob body, so the header and the blob cannot land in separate
+		// reads no matter how the receiver buffers.
+		combined := append(header, body...)
+		if _, err := conn.Write(combined); err != nil {
+			t.Errorf("write combined header+blob: %v", err)
+		}
+	})
+	defer srv.Close()
+
+	var got bytes.Buffer
+	if _, err := srv.client.FetchCapture(context.Background(), "big.wiglecsv", &got); err != nil {
+		t.Fatalf("FetchCapture() error = %v", err)
+	}
+	if !bytes.Equal(got.Bytes(), body) {
+		t.Fatalf("got %d bytes, want %d bytes matching body", got.Len(), len(body))
+	}
+}
+
+func mustMarshal(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return b
+}
