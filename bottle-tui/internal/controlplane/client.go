@@ -113,6 +113,12 @@ type rpcConn struct {
 }
 
 func (r *rpcConn) close() { _ = r.conn.Close() }
+
+// blobReader composes anything the JSON decoder has already buffered with the
+// rest of the connection. Reading only from the connection would silently
+// drop the leading bytes of every blob.
+func (r *rpcConn) blobReader() io.Reader { return io.MultiReader(r.dec.Buffered(), r.conn) }
+
 func (r *rpcConn) call(ctx context.Context, msg wireMessage) (wireMessage, error) {
 	if err := r.enc.Encode(msg); err != nil {
 		return wireMessage{}, err
@@ -249,6 +255,59 @@ func (c *Client) StreamEvents(ctx context.Context, from uint64) (<-chan Event, <
 		}
 	}()
 	return out, errs
+}
+
+type Capture struct {
+	Name       string    `json:"name"`
+	SizeBytes  int64     `json:"size_bytes"`
+	ModifiedAt time.Time `json:"modified_at"`
+}
+
+func (c *Client) Captures(ctx context.Context) ([]Capture, error) {
+	m, err := c.request(ctx, "capture-list", "capture_list", false, nil)
+	if err != nil {
+		return nil, err
+	}
+	var list []Capture
+	if len(m.Payload) == 0 {
+		return nil, nil
+	}
+	err = json.Unmarshal(m.Payload, &list)
+	return list, err
+}
+
+// FetchCapture streams one capture into dst, verifying the digest the Pi
+// declared in the header. The connection is consumed by the transfer, which
+// is why this opens its own rather than reusing request().
+func (c *Client) FetchCapture(ctx context.Context, name string, dst io.Writer) (BlobHeader, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, err := c.open(ctx)
+	if err != nil {
+		return BlobHeader{}, err
+	}
+	defer r.close()
+	if _, err := r.call(ctx, wireMessage{Type: "hello", Version: protocolVersion, ClientID: c.clientID}); err != nil {
+		return BlobHeader{}, err
+	}
+	body, err := json.Marshal(struct {
+		Name string `json:"name"`
+	}{Name: name})
+	if err != nil {
+		return BlobHeader{}, err
+	}
+	m, err := r.call(ctx, wireMessage{Type: "request", Version: protocolVersion, ID: "capture-fetch", Op: "capture_fetch", Payload: body})
+	if err != nil {
+		return BlobHeader{}, err
+	}
+	var header BlobHeader
+	if err := json.Unmarshal(m.Payload, &header); err != nil {
+		return BlobHeader{}, fmt.Errorf("decode capture header: %w", err)
+	}
+	if err := ReceiveBlob(r.blobReader(), header.SizeBytes, header.SHA256, dst); err != nil {
+		return header, err
+	}
+	return header, nil
 }
 
 func NewMTLSOpener(c *Client) (tunnel.StreamOpener, error) {
