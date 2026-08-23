@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -67,6 +68,36 @@ func TestAppQuitCancelsContextWhenNoTunnel(t *testing.T) {
 	}
 	if app.eng.ctx.Err() == nil {
 		t.Fatalf("expected root context to be canceled")
+	}
+}
+
+func TestActivatingCapturesIssuesListingCmd(t *testing.T) {
+	app := testApp()
+	updated, cmd := app.setActive(screenCaptures)
+	if updated.active != screenCaptures {
+		t.Fatalf("expected active screen to be captures, got %v", updated.active)
+	}
+	if cmd == nil {
+		t.Fatalf("expected setActive(screenCaptures) to return a listing cmd")
+	}
+	msg := cmd()
+	if _, ok := msg.(capturesListedMsg); !ok {
+		t.Fatalf("expected capturesListedMsg from the activation cmd, got %T", msg)
+	}
+}
+
+func TestActivatingCapturesUnpairedSurfacesPairingError(t *testing.T) {
+	app := testApp() // no profile paired: eng.clients holds no client
+	_, cmd := app.setActive(screenCaptures)
+	if cmd == nil {
+		t.Fatalf("expected setActive(screenCaptures) to return a listing cmd")
+	}
+	msg, ok := cmd().(capturesListedMsg)
+	if !ok {
+		t.Fatalf("expected capturesListedMsg, got %T", msg)
+	}
+	if msg.err == nil || !strings.Contains(msg.err.Error(), "pair a profile first (screen 2)") {
+		t.Fatalf("expected pairing error, got %v", msg.err)
 	}
 }
 

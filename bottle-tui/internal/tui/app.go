@@ -182,6 +182,9 @@ func (m App) setActive(target screen) (App, tea.Cmd) {
 		return m, m.survey.Activate()
 	}
 	if target == screenCaptures {
+		// Without this, a first visit shows an empty list with no
+		// explanation, now that captures.View() no longer gates on pairing
+		// state itself (that feedback lives in the message path instead).
 		return m, fetchCapturesListCmd(m.eng)
 	}
 	return m, nil

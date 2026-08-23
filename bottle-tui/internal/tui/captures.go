@@ -155,18 +155,25 @@ func (m capturesModel) View() string {
 	out += styleDim.Render("[r] refresh  [f] fetch selected  [j/k] move") + "\n\n"
 
 	if len(m.files) == 0 {
-		out += styleDim.Render("no captures listed yet")
-	}
-	for i, f := range m.files {
-		marker := "  "
-		if i == m.selected {
-			marker = "> "
+		// Don't stack this hint on top of an error: when a fetch or list
+		// attempt has already failed, the error line below says enough on
+		// its own and a generic "no captures" line under it would just be
+		// noise (or, worse, look like an unrelated second problem).
+		if m.err == nil {
+			out += styleDim.Render("no captures listed yet — press r to list, or pair a profile first (screen 2) if unpaired")
 		}
-		line := fmt.Sprintf("%s%s", marker, f.Name)
-		if i == m.selected {
-			line = styleLabel.Render(line)
+	} else {
+		for i, f := range m.files {
+			marker := "  "
+			if i == m.selected {
+				marker = "> "
+			}
+			line := fmt.Sprintf("%s%s", marker, f.Name)
+			if i == m.selected {
+				line = styleLabel.Render(line)
+			}
+			out += line + "\n"
 		}
-		out += line + "\n"
 	}
 
 	if m.fetching {
