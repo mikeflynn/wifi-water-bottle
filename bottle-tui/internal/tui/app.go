@@ -19,9 +19,10 @@ const (
 	screenSurvey
 	screenTunnel
 	screenWigle
+	screenCaptures
 )
 
-var screenOrder = []screen{screenDashboard, screenPairing, screenProvision, screenUpdate, screenSurvey, screenTunnel, screenWigle}
+var screenOrder = []screen{screenDashboard, screenPairing, screenProvision, screenUpdate, screenSurvey, screenTunnel, screenWigle, screenCaptures}
 
 var screenTitles = map[screen]string{
 	screenDashboard: "1:dashboard",
@@ -31,6 +32,7 @@ var screenTitles = map[screen]string{
 	screenSurvey:    "5:survey",
 	screenTunnel:    "6:tunnel",
 	screenWigle:     "7:wigle",
+	screenCaptures:  "8:captures",
 }
 
 func nextScreen(s screen) screen {
@@ -76,6 +78,7 @@ type App struct {
 	survey    surveyModel
 	tunnel    tunnelModel
 	wigle     wigleModel
+	captures  capturesModel
 }
 
 func NewApp(ctx context.Context, cancel context.CancelFunc, deps AppDeps) App {
@@ -92,6 +95,7 @@ func NewApp(ctx context.Context, cancel context.CancelFunc, deps AppDeps) App {
 		survey:    newSurveyModel(eng),
 		tunnel:    newTunnelModel(eng),
 		wigle:     newWigleModel(eng),
+		captures:  newCapturesModel(eng),
 	}
 }
 
@@ -177,6 +181,9 @@ func (m App) setActive(target screen) (App, tea.Cmd) {
 	if target == screenSurvey {
 		return m, m.survey.Activate()
 	}
+	if target == screenCaptures {
+		return m, fetchCapturesListCmd(m.eng)
+	}
 	return m, nil
 }
 
@@ -196,6 +203,8 @@ func (m App) activeFocused() bool {
 		return m.tunnel.Focused()
 	case screenWigle:
 		return m.wigle.Focused()
+	case screenCaptures:
+		return m.captures.Focused()
 	}
 	return false
 }
@@ -217,6 +226,8 @@ func (m App) updateActiveScreen(msg tea.Msg) (App, tea.Cmd) {
 		m.tunnel, cmd = m.tunnel.Update(msg)
 	case screenWigle:
 		m.wigle, cmd = m.wigle.Update(msg)
+	case screenCaptures:
+		m.captures, cmd = m.captures.Update(msg)
 	}
 	return m, cmd
 }
@@ -237,6 +248,8 @@ func (m App) broadcast(msg tea.Msg) (App, tea.Cmd) {
 	m.tunnel, cmd = m.tunnel.Update(msg)
 	cmds = append(cmds, cmd)
 	m.wigle, cmd = m.wigle.Update(msg)
+	cmds = append(cmds, cmd)
+	m.captures, cmd = m.captures.Update(msg)
 	cmds = append(cmds, cmd)
 	return m, tea.Batch(cmds...)
 }
@@ -277,6 +290,8 @@ func (m App) activeView() string {
 		return m.tunnel.View()
 	case screenWigle:
 		return m.wigle.View()
+	case screenCaptures:
+		return m.captures.View()
 	}
 	return ""
 }
