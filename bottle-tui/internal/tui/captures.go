@@ -81,6 +81,9 @@ func fetchCaptureCmd(eng *engine, name string) tea.Cmd {
 		if err != nil {
 			return captureFetchedMsg{name: name, err: err}
 		}
+		// On the success path the temp file has already been os.Rename'd to
+		// final below, so this fires as a harmless ENOENT; it only actually
+		// removes anything when an error path returns first.
 		defer os.Remove(temp.Name())
 		if _, err := client.FetchCapture(eng.ctx, name, temp); err != nil {
 			temp.Close()
@@ -121,12 +124,12 @@ func (m capturesModel) Update(msg tea.Msg) (capturesModel, tea.Cmd) {
 		return m, nil
 	case tea.KeyMsg:
 		switch msg.String() {
-		case "j":
+		case "j", "down":
 			if m.selected < len(m.files)-1 {
 				m.selected++
 			}
 			return m, nil
-		case "k":
+		case "k", "up":
 			if m.selected > 0 {
 				m.selected--
 			}
@@ -148,11 +151,27 @@ func (m capturesModel) Update(msg tea.Msg) (capturesModel, tea.Cmd) {
 	return m, nil
 }
 
+// formatCaptureSize renders a byte count the way the captures list row
+// needs it: compact enough not to blow out the row width for a large
+// capture, but exact (not rounded to a fuzzy unit) for a small one.
+func formatCaptureSize(size int64) string {
+	const unit = 1024
+	if size < unit {
+		return fmt.Sprintf("%d B", size)
+	}
+	div, exp := int64(unit), 0
+	for n := size / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(size)/float64(div), "KMGTPE"[exp])
+}
+
 func (m capturesModel) Focused() bool { return false }
 
 func (m capturesModel) View() string {
 	out := styleTitle.Render("Captures") + "\n\n"
-	out += styleDim.Render("[r] refresh  [f] fetch selected  [j/k] move") + "\n\n"
+	out += styleDim.Render("[r] refresh  [f] fetch selected  [j/k or up/down] move") + "\n\n"
 
 	if len(m.files) == 0 {
 		// Don't stack this hint on top of an error: when a fetch or list
@@ -168,7 +187,7 @@ func (m capturesModel) View() string {
 			if i == m.selected {
 				marker = "> "
 			}
-			line := fmt.Sprintf("%s%s", marker, f.Name)
+			line := fmt.Sprintf("%s%-32s %10s  %s", marker, f.Name, formatCaptureSize(f.SizeBytes), f.ModifiedAt.Local().Format("2006-01-02 15:04:05"))
 			if i == m.selected {
 				line = styleLabel.Render(line)
 			}

@@ -4,6 +4,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/controlplane"
 )
@@ -37,6 +40,42 @@ func TestCapturesSelectionMovesWithJAndK(t *testing.T) {
 	m, _ = m.Update(keyMsgRune('k'))
 	if m.selected != 0 {
 		t.Fatalf("selected = %d after k, want 0", m.selected)
+	}
+}
+
+// TestCapturesViewShowsSizeAndDate pins down the spec requirement that each
+// captures row shows size and modified date, not just the file name.
+func TestCapturesViewShowsSizeAndDate(t *testing.T) {
+	m := newCapturesModel(&engine{clients: &clientHolder{}})
+	modified := time.Date(2026, 8, 14, 9, 30, 0, 0, time.UTC)
+	m, _ = m.Update(capturesListedMsg{files: []controlplane.Capture{
+		{Name: "Kismet-1.wiglecsv", SizeBytes: 2048, ModifiedAt: modified},
+	}})
+
+	view := m.View()
+	if !strings.Contains(view, "2.0 KiB") {
+		t.Errorf("view does not show the capture size:\n%s", view)
+	}
+	if !strings.Contains(view, "2026-08-14") {
+		t.Errorf("view does not show the modified date:\n%s", view)
+	}
+}
+
+// TestCapturesSelectionMovesWithArrowKeys pins down that up/down are bound
+// alongside j/k, per the spec's "selection works with arrow keys".
+func TestCapturesSelectionMovesWithArrowKeys(t *testing.T) {
+	m := newCapturesModel(&engine{clients: &clientHolder{}})
+	m, _ = m.Update(capturesListedMsg{files: []controlplane.Capture{
+		{Name: "a.wiglecsv"}, {Name: "b.wiglecsv"},
+	}})
+
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.selected != 1 {
+		t.Fatalf("selected = %d after down, want 1", m.selected)
+	}
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if m.selected != 0 {
+		t.Fatalf("selected = %d after up, want 0", m.selected)
 	}
 }
 
