@@ -36,6 +36,15 @@ If the script reports that it **skipped** the interface step, your SSH session w
 
 Then skip to [Day to day](#day-to-day-after-this).
 
+### Migrating an existing Pi
+
+Pis bootstrapped before this layout existed have `/usr/local/bin/bottle-agent`
+as a plain regular file. Re-running `./deploy/bootstrap-pi.sh <user>@<pi>`
+migrates them in place: it replaces that file with a symlink into
+`/opt/bottle-agent/releases/<version>/`, rewrites the systemd unit to point
+at `/opt/bottle-agent/current/bottle-agent`, and reloads/restarts the
+service. The CA, pairings, and job state are untouched.
+
 ## The manual path
 
 Exactly what the script does, if you'd rather do it by hand or need to debug a step.
@@ -55,11 +64,23 @@ scp ../deploy/bottle-agent-link.conf <user>@<pi>:~/   # used in step 4
 On the Pi:
 
 ```sh
-sudo mv bottle-agent /usr/local/bin/bottle-agent
+sudo install -d -m 0755 /opt/bottle-agent/releases/manual
+sudo install -m 0755 bottle-agent /opt/bottle-agent/releases/manual/bottle-agent
+sudo ln -sfn /opt/bottle-agent/releases/manual /opt/bottle-agent/current
+sudo rm -f /usr/local/bin/bottle-agent
+sudo ln -sfn /opt/bottle-agent/current/bottle-agent /usr/local/bin/bottle-agent
 sudo mv bottle-agent.service /etc/systemd/system/bottle-agent.service
 sudo systemctl daemon-reload
 sudo systemctl enable bottle-agent
 ```
+
+The binary lives under a versioned release directory
+(`/opt/bottle-agent/releases/<version>/bottle-agent`), `/opt/bottle-agent/current`
+is a symlink to the active release, and `/usr/local/bin/bottle-agent` is a
+symlink to `/opt/bottle-agent/current/bottle-agent`. The `rm -f` before the
+last `ln` matters: on a Pi bootstrapped before this layout existed,
+`/usr/local/bin/bottle-agent` is a regular file, and `ln -sfn` will not
+replace a regular file with a symlink.
 
 `enable` is safe now — the unit has `ConditionPathExists=/etc/bottle-agent/pki/server-cert.pem`, so it won't actually start until after step 2.
 

@@ -79,7 +79,18 @@ if systemctl is-active --quiet bottle-agent; then
 	echo "bottle-agent is running; stopping it to replace the binary"
 	systemctl stop bottle-agent
 fi
-install -m 0755 -o root -g root "$SRC_DIR/bottle-agent" /usr/local/bin/bottle-agent
+
+step "Installing the agent binary into the release layout"
+RELEASE="${RELEASE_VERSION:-bootstrap}"
+install -d -m 0755 "/opt/bottle-agent/releases/$RELEASE"
+install -m 0755 "$SRC_DIR/bottle-agent" "/opt/bottle-agent/releases/$RELEASE/bottle-agent"
+ln -sfn "/opt/bottle-agent/releases/$RELEASE" /opt/bottle-agent/current.tmp
+mv -Tf /opt/bottle-agent/current.tmp /opt/bottle-agent/current
+# The provisioning lifecycle shells out to `bottle-agent configure` by name,
+# so PATH must resolve to whichever release is current.
+rm -f /usr/local/bin/bottle-agent
+ln -sfn /opt/bottle-agent/current/bottle-agent /usr/local/bin/bottle-agent
+
 install -m 0644 -o root -g root "$SRC_DIR/bottle-agent.service" /etc/systemd/system/bottle-agent.service
 systemctl daemon-reload
 systemctl enable bottle-agent

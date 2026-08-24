@@ -98,6 +98,8 @@ trap 'rm -rf "$WORK"' EXIT
 step "Building bottle-agent for linux/arm64"
 (cd bottle-agent && GOOS=linux GOARCH=arm64 go build -o "$WORK/bottle-agent" .)
 
+export RELEASE_VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo bootstrap)"
+
 step "Copying files to $TARGET:~/$REMOTE_DIR"
 ssh "$TARGET" "mkdir -p ~/$REMOTE_DIR"
 scp -q "$WORK/bottle-agent" \
@@ -109,9 +111,11 @@ scp -q "$WORK/bottle-agent" \
 step "Running bootstrap on the Pi"
 # SSH_CONNECTION is expanded by the login shell before sudo strips it, so the
 # remote script can tell whether it is about to reconfigure the interface
-# we're connected over.
+# we're connected over. RELEASE_VERSION is passed explicitly on the remote
+# command line — ssh does not forward arbitrary environment variables by
+# default, so exporting it locally is not enough.
 ssh -t "$TARGET" \
-	"chmod +x ~/$REMOTE_DIR/pi-bootstrap-remote.sh && sudo ~/$REMOTE_DIR/pi-bootstrap-remote.sh --profile '$PROFILE' --iface '$IFACE' --ssh-peer \"\${SSH_CONNECTION%% *}\""
+	"chmod +x ~/$REMOTE_DIR/pi-bootstrap-remote.sh && sudo RELEASE_VERSION='$RELEASE_VERSION' ~/$REMOTE_DIR/pi-bootstrap-remote.sh --profile '$PROFILE' --iface '$IFACE' --ssh-peer \"\${SSH_CONNECTION%% *}\""
 
 step "Retrieving profile '$PROFILE'"
 # tar over SSH rather than scp: the profile files are root-owned mode 0600.
