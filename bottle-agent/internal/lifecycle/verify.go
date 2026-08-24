@@ -96,6 +96,14 @@ func (v *Verifier) VerifyPending() (Pending, error) {
 		// rather than short-circuiting on it.
 		clearErr := v.clear(v.markerPath)
 		if rollbackErr := v.host.Rollback(pending.Previous); rollbackErr != nil {
+			if clearErr != nil {
+				// The marker's presence changes what the next boot does, so
+				// a clear failure can't be dropped just because rollback
+				// also failed: an operator diagnosing a doubly-failed host
+				// needs both to predict what a power cycle will do.
+				v.record(pending, Failed, fmt.Sprintf("health check failed: %v; rollback failed: %v; clear failed: %v", err, rollbackErr, clearErr))
+				return pending, fmt.Errorf("rollback failed: %w; clear failed: %v", rollbackErr, clearErr)
+			}
 			v.record(pending, Failed, fmt.Sprintf("health check failed: %v; rollback failed: %v", err, rollbackErr))
 			return pending, fmt.Errorf("rollback failed: %w", rollbackErr)
 		}

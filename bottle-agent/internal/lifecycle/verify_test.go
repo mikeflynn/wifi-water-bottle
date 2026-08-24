@@ -234,6 +234,36 @@ func TestVerifyPendingStillRollsBackWhenClearingTheMarkerFails(t *testing.T) {
 	}
 }
 
+func TestVerifyPendingReportsBothFailuresWhenClearAndRollbackBothFail(t *testing.T) {
+	// When the marker survives (clear failed) AND the release wasn't
+	// restored (rollback failed), the next boot's outcome depends on the
+	// marker's presence: it takes the abandoned branch instead of retrying.
+	// An operator diagnosing a Pi that failed both must see the clear
+	// failure, not just the rollback failure, or they can't predict what a
+	// power cycle will do.
+	host := newHost()
+	host.healthErr = errors.New("kismet is not active")
+	host.rollbackErr = errors.New("symlink busy")
+	path := filepath.Join(t.TempDir(), "pending.json")
+	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewMemoryJobs()
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	clearFailure := errors.New("remove pending.json: read-only file system")
+	v.clear = func(string) error { return clearFailure }
+
+	_, err := v.VerifyPending()
+
+	if err == nil || !strings.Contains(err.Error(), "read-only file system") || !strings.Contains(err.Error(), "symlink busy") {
+		t.Errorf("VerifyPending() error = %v, want it to mention both the clear and rollback failures", err)
+	}
+	job, _ := jobs.Get("update-1")
+	if job.State != Failed || !strings.Contains(job.Message, "read-only file system") || !strings.Contains(job.Message, "symlink busy") {
+		t.Errorf("job = %#v, want the message to mention both the clear and rollback failures", job)
+	}
+}
+
 func TestVerifyPendingDoesNotDowngradeAnAlreadySucceededJob(t *testing.T) {
 	// Simulates a crash between recording success and clearing the marker:
 	// the marker survives with Attempts=1, but the job already shows
