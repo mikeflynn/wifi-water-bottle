@@ -207,6 +207,100 @@ func TestStageActivateActiveReleaseRoundTrip(t *testing.T) {
 	}
 }
 
+// TestStageRestagingLiveVersionLeavesBinaryIntact pins the same hazard
+// deploy/pi-bootstrap-remote.sh guards against: re-staging the version that
+// "current" already points at (a retried push, or a re-run job) must not
+// write through the live binary in place. Stage must write to a sibling path
+// and rename into place, so a re-stage never leaves the file the process
+// under "current" is actually running from mid-write.
+func TestStageRestagingLiveVersionLeavesBinaryIntact(t *testing.T) {
+	releasesDir := t.TempDir()
+	currentLink := filepath.Join(t.TempDir(), "current")
+	h := New(WithCommandRunner(&fakeRunner{}), WithReleasesDir(releasesDir), WithCurrentLink(currentLink))
+
+	if err := h.Stage("v2", []byte("first bytes")); err != nil {
+		t.Fatalf("Stage() error = %v", err)
+	}
+	if err := h.Activate("v2"); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	staged := filepath.Join(releasesDir, "v2", "bottle-agent")
+
+	// Re-stage the same, now-live version.
+	if err := h.Stage("v2", []byte("second bytes, same version")); err != nil {
+		t.Fatalf("re-Stage() error = %v", err)
+	}
+
+	// No leftover sibling temp file from the rename-into-place.
+	entries, err := os.ReadDir(filepath.Join(releasesDir, "v2"))
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	for _, e := range entries {
+		if e.Name() != "bottle-agent" {
+			t.Errorf("unexpected leftover entry in release dir: %s", e.Name())
+		}
+	}
+
+	got, err := os.ReadFile(staged)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if string(got) != "second bytes, same version" {
+		t.Fatalf("staged content = %q, want the re-staged payload", got)
+	}
+	info, err := os.Stat(staged)
+	if err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("staged binary mode = %v, want 0755", info.Mode().Perm())
+	}
+}
+
+// TestStageFailedRestageLeavesLiveBinaryUntouched forces the write half of
+// Stage's write-then-rename to fail (by making the release directory
+// unwritable) and asserts the binary that "current" points at survives
+// unmodified. This is the actual hazard: a truncated write straight into
+// bottle-agent (disk full, process killed mid-write) would corrupt the
+// running release with no earlier one to fall back to. Skipped when running
+// as root, where directory permission bits don't gate writes.
+func TestStageFailedRestageLeavesLiveBinaryUntouched(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory write permission is not enforced for root")
+	}
+	releasesDir := t.TempDir()
+	currentLink := filepath.Join(t.TempDir(), "current")
+	h := New(WithCommandRunner(&fakeRunner{}), WithReleasesDir(releasesDir), WithCurrentLink(currentLink))
+
+	if err := h.Stage("v2", []byte("live bytes")); err != nil {
+		t.Fatalf("Stage() error = %v", err)
+	}
+	if err := h.Activate("v2"); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+	releaseDir := filepath.Join(releasesDir, "v2")
+	if err := os.Chmod(releaseDir, 0o555); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	defer os.Chmod(releaseDir, 0o755)
+
+	if err := h.Stage("v2", []byte("corrupt bytes")); err == nil {
+		t.Fatal("expected re-Stage to fail while the release dir is read-only")
+	}
+
+	if err := os.Chmod(releaseDir, 0o755); err != nil {
+		t.Fatalf("Chmod() error = %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(releaseDir, "bottle-agent"))
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if string(got) != "live bytes" {
+		t.Fatalf("live binary was modified by a failed re-stage: got %q", got)
+	}
+}
+
 func TestRollbackRejectsEmptyVersion(t *testing.T) {
 	// filepath.Join(releasesDir, "") cleans to releasesDir itself, which
 	// os.Stat finds happily — that would point "current" at a directory with

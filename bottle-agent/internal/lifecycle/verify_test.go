@@ -10,6 +10,7 @@ import (
 
 func TestVerifyPendingClearsTheMarkerWhenHealthy(t *testing.T) {
 	host := newHost()
+	host.active = "v2"
 	path := filepath.Join(t.TempDir(), "pending.json")
 	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
 		t.Fatal(err)
@@ -64,6 +65,7 @@ func TestVerifyPendingDoesNotRetryAnAbandonedAttempt(t *testing.T) {
 	// A marker that already recorded an attempt means verification ran and
 	// did not finish — retrying it forever would be a restart loop.
 	host := newHost()
+	host.active = "v2"
 	path := filepath.Join(t.TempDir(), "pending.json")
 	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1", Attempts: 1}); err != nil {
 		t.Fatal(err)
@@ -84,6 +86,7 @@ func TestVerifyPendingDoesNotRetryAnAbandonedAttempt(t *testing.T) {
 
 func TestVerifyPendingRecordsTheAttemptBeforeChecking(t *testing.T) {
 	host := newHost()
+	host.active = "v2"
 	path := filepath.Join(t.TempDir(), "pending.json")
 	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
 		t.Fatal(err)
@@ -115,6 +118,7 @@ func TestVerifyPendingDoesNotRollBackWithNoPreviousRelease(t *testing.T) {
 	// Rollback("") would resolve to the releases directory itself and brick
 	// the Pi, so this must not roll back at all.
 	host := newHost()
+	host.active = "v2"
 	host.healthErr = errors.New("kismet is not active")
 	path := filepath.Join(t.TempDir(), "pending.json")
 	if err := WritePending(path, Pending{Version: "v2", Previous: "", JobID: "update-1"}); err != nil {
@@ -141,6 +145,7 @@ func TestVerifyPendingDoesNotRollBackWithNoPreviousRelease(t *testing.T) {
 
 func TestVerifyPendingReportsRollbackFailure(t *testing.T) {
 	host := newHost()
+	host.active = "v2"
 	host.healthErr = errors.New("kismet is not active")
 	host.rollbackErr = errors.New("symlink busy")
 	path := filepath.Join(t.TempDir(), "pending.json")
@@ -242,6 +247,7 @@ func TestVerifyPendingReportsBothFailuresWhenClearAndRollbackBothFail(t *testing
 	// failure, not just the rollback failure, or they can't predict what a
 	// power cycle will do.
 	host := newHost()
+	host.active = "v2"
 	host.healthErr = errors.New("kismet is not active")
 	host.rollbackErr = errors.New("symlink busy")
 	path := filepath.Join(t.TempDir(), "pending.json")
@@ -270,6 +276,7 @@ func TestVerifyPendingDoesNotDowngradeAnAlreadySucceededJob(t *testing.T) {
 	// Succeeded. The next boot's abandoned-attempt handling must not
 	// overwrite that with Failed.
 	host := newHost()
+	host.active = "v2"
 	path := filepath.Join(t.TempDir(), "pending.json")
 	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1", Attempts: 1}); err != nil {
 		t.Fatal(err)
@@ -287,5 +294,49 @@ func TestVerifyPendingDoesNotDowngradeAnAlreadySucceededJob(t *testing.T) {
 	}
 	if _, ok, _ := LoadPending(path); ok {
 		t.Error("marker must still be cleared")
+	}
+}
+
+// TestVerifyPendingDoesNotClaimSuccessWhenActivationNeverHappened covers the
+// gap between WritePending and host.Activate() flipping the symlink: if
+// power is lost in that window, the next boot finds a marker naming a
+// release that host.ActiveRelease() does not agree with — whatever was
+// current before staging is still current, and it wasn't touched by the
+// failed activation attempt. A naive health check against that release
+// passes trivially (it's the old release; it was fine before), so without a
+// mismatch check the operator would be told the pushed release verified
+// when it never even started running.
+func TestVerifyPendingDoesNotClaimSuccessWhenActivationNeverHappened(t *testing.T) {
+	host := newHost()
+	host.active = "v1" // current symlink never got flipped to v2
+	path := filepath.Join(t.TempDir(), "pending.json")
+	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewMemoryJobs()
+	v := NewVerifier(host, jobs, path, time.Second)
+
+	_, err := v.VerifyPending()
+	if !errors.Is(err, ErrActivationNeverHappened) {
+		t.Fatalf("VerifyPending() error = %v, want ErrActivationNeverHappened", err)
+	}
+	if host.rolledBack != 0 {
+		t.Errorf("rolled back %d times, but nothing was ever activated to roll back from", host.rolledBack)
+	}
+	if host.active != "v1" {
+		t.Errorf("active = %q, want it left alone at the release that was already running", host.active)
+	}
+	job, _ := jobs.Get("update-1")
+	if job.State != Failed {
+		t.Errorf("job state = %s, want Failed (not Succeeded — the release never actually ran)", job.State)
+	}
+	if job.State == Succeeded {
+		t.Error("job falsely reports the pushed release verified")
+	}
+	if !strings.Contains(job.Message, "v2") || !strings.Contains(job.Message, "v1") {
+		t.Errorf("job message = %q, want it to name both the pending and the actually-active release so an operator can tell this apart from a failed health check", job.Message)
+	}
+	if _, ok, _ := LoadPending(path); ok {
+		t.Error("marker must be cleared even though activation never happened")
 	}
 }

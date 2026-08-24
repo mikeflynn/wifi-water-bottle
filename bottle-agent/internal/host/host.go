@@ -250,15 +250,30 @@ func (h *Host) Stage(version string, payload []byte) error {
 	// point straight at a release directory and /usr/local/bin/bottle-agent
 	// can symlink through it by a fixed name.
 	dest := filepath.Join(dir, "bottle-agent")
-	if err := os.WriteFile(dest, payload, 0o755); err != nil {
+	// Write to a sibling path and rename into place rather than writing dest
+	// directly, for the same reason pi-bootstrap-remote.sh does (see its
+	// "Installing the agent binary" step): re-staging the SAME version — a
+	// retried push, or a re-run job — would otherwise overwrite the binary
+	// "current" may already point at, live. A partial write there (disk
+	// full, killed process) corrupts the running release with nothing
+	// earlier to fall back to. Renaming within the same directory is a
+	// rename(2), so the swap is atomic and a failed write leaves whatever
+	// was staged before untouched.
+	tmp := dest + ".new"
+	if err := os.WriteFile(tmp, payload, 0o755); err != nil {
 		return fmt.Errorf("write staged release: %w", err)
 	}
 	// os.WriteFile applies perm & ^umask when creating the file, so an
 	// operator umask could leave the binary non-executable. Chmod explicitly
 	// so the mode is exact regardless of umask, matching the deploy script's
 	// `install -m 0755`.
-	if err := os.Chmod(dest, 0o755); err != nil {
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("make staged release executable: %w", err)
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("activate staged release: %w", err)
 	}
 	return nil
 }

@@ -24,6 +24,7 @@ type fakeHost struct {
 	staged       []string
 	active       string
 	activated    []string
+	activateHook func()
 	rolledBack   int
 	rollbackHook func()
 	rollbackErr  error
@@ -54,6 +55,9 @@ func (h *fakeHost) Stage(version string, _ []byte) error {
 }
 func (h *fakeHost) ActiveRelease() string { return h.active }
 func (h *fakeHost) Activate(version string) error {
+	if h.activateHook != nil {
+		h.activateHook()
+	}
 	h.activated = append(h.activated, version)
 	h.active = version
 	return nil
@@ -335,5 +339,41 @@ func TestApplyPushedRequiresACompleteRequest(t *testing.T) {
 		if _, err := u.ApplyPushed(context.Background(), req); err == nil {
 			t.Errorf("ApplyPushed(%#v) error = nil, want a validation error", req)
 		}
+	}
+}
+
+// TestApplyPushedWritesTheMarkerBeforeActivating pins the ordering guarantee
+// itself, rather than just its end state: the marker must already be on disk
+// with the right content at the moment Activate is called, not merely by the
+// time ApplyPushed returns. If power is lost inside host.Activate (which is
+// exactly the restart that can kill this process), the marker must already
+// be durable. A reordering inside applyRelease that moved the marker write
+// after Activate would not be caught by asserting only the final state, since
+// the fake host's Activate always succeeds — this test catches it by
+// inspecting the marker from inside the hook Activate runs.
+func TestApplyPushedWritesTheMarkerBeforeActivating(t *testing.T) {
+	host := newHost()
+	host.active = "v1"
+	marker := filepath.Join(t.TempDir(), "pending.json")
+	u := NewPushUpdater(host, NewMemoryJobs(), marker)
+	payload := []byte("new agent binary")
+
+	var sawPending Pending
+	var sawOK bool
+	host.activateHook = func() {
+		sawPending, sawOK, _ = LoadPending(marker)
+	}
+
+	if _, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-1", Version: "v2", SHA256: SHA256(payload), Payload: payload,
+	}); err != nil {
+		t.Fatalf("ApplyPushed() error = %v", err)
+	}
+
+	if !sawOK {
+		t.Fatal("marker was not present at the moment Activate was called")
+	}
+	if sawPending.Version != "v2" || sawPending.Previous != "v1" || sawPending.JobID != "update-1" {
+		t.Errorf("marker seen during Activate = %#v, want version v2, previous v1, job update-1", sawPending)
 	}
 }

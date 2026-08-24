@@ -18,6 +18,15 @@ var ErrVerificationAbandoned = errors.New("pending release verification abandone
 // than a real release and brick the host, so no rollback is attempted.
 var ErrNoPreviousRelease = errors.New("staged release failed verification and there is no previous release to roll back to")
 
+// ErrActivationNeverHappened means the marker names a release that
+// host.ActiveRelease() does not agree with. The marker is written before
+// Activate() flips the "current" symlink, so power loss in that gap leaves a
+// marker for a release that was never actually switched to. Whatever IS
+// current is presumably fine — it's what was running before the attempt —
+// so this is reported distinctly from a failed health check: nothing ran
+// unhealthy, the pushed release simply never took effect.
+var ErrActivationNeverHappened = errors.New("pending release marker names a version that was never activated")
+
 // Verifier runs at agent start, before the control plane serves. It is the
 // other half of activation: staging and symlink-flipping happen before a
 // restart, and this decides whether that release gets to stay. Verification
@@ -45,6 +54,23 @@ func (v *Verifier) VerifyPending() (Pending, error) {
 	if err != nil || !ok {
 		return Pending{}, err
 	}
+
+	// The marker is written strictly before Activate() flips the "current"
+	// symlink (see ApplyPushed). If power is lost in that gap, the release
+	// named here was never switched to: ActiveRelease() still reports
+	// whatever was running before. Health-checking that release would pass
+	// trivially and — without this check — get reported as the pushed
+	// release verifying successfully, when it never even started running.
+	// This can only happen with Attempts == 0: an Attempts > 0 marker means
+	// a prior boot already got past this check (Activate() must have run,
+	// or this same check would have cleared the marker before Attempts was
+	// ever persisted), so it's checked ahead of the abandoned-attempt logic.
+	if active := v.host.ActiveRelease(); active != pending.Version {
+		v.record(pending, Failed, fmt.Sprintf("UPDATE_NOT_ACTIVATED: pending release %s was never activated (currently running %s); release left as-is", pending.Version, active))
+		_ = v.clear(v.markerPath)
+		return pending, fmt.Errorf("%w: pending release %s, active release %s", ErrActivationNeverHappened, pending.Version, active)
+	}
+
 	if pending.Attempts > 0 {
 		// Verification already ran once and didn't reach a conclusion
 		// (e.g. the watchdog killed the process mid-check). Retrying would
