@@ -44,9 +44,53 @@ func TestPendingIsOwnerOnly(t *testing.T) {
 	}
 }
 
+func TestPendingModeEnforcedOnRewrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pending-release.json")
+	// Pre-create with permissive mode
+	if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Verify it's 0644 before rewrite
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o644 {
+		t.Errorf("pre-created mode = %o, want 644", perm)
+	}
+	// Rewrite with WritePending
+	if err := WritePending(path, Pending{Version: "v2"}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify it's now 0600
+	info, err = os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("after rewrite mode = %o, want 600", perm)
+	}
+}
+
 func TestClearPendingIsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pending-release.json")
 	if err := ClearPending(path); err != nil {
 		t.Errorf("ClearPending() on a missing file error = %v, want nil", err)
+	}
+}
+
+func TestLoadPendingReportsCorruptMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pending-release.json")
+	// Write corrupt JSON
+	if err := os.WriteFile(path, []byte("{invalid json}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// LoadPending must return an error, not report absence
+	_, ok, err := LoadPending(path)
+	if err == nil {
+		t.Errorf("LoadPending(corrupt) error = nil, ok = %v, want error", ok)
+	}
+	if ok {
+		t.Errorf("LoadPending(corrupt) ok = true, want false")
 	}
 }
