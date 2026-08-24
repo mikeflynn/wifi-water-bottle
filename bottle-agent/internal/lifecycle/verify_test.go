@@ -108,3 +108,117 @@ func TestVerifyPendingIsANoOpWithoutAMarker(t *testing.T) {
 		t.Errorf("VerifyPending() error = %v, want nil on a normal start", err)
 	}
 }
+
+func TestVerifyPendingDoesNotRollBackWithNoPreviousRelease(t *testing.T) {
+	// Previous is empty for the first release ever pushed to a Pi (and any
+	// case where the current symlink was unreadable at activation time).
+	// Rollback("") would resolve to the releases directory itself and brick
+	// the Pi, so this must not roll back at all.
+	host := newHost()
+	host.healthErr = errors.New("kismet is not active")
+	path := filepath.Join(t.TempDir(), "pending.json")
+	if err := WritePending(path, Pending{Version: "v2", Previous: "", JobID: "update-1"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewMemoryJobs()
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+
+	_, err := v.VerifyPending()
+	if err == nil || errors.Is(err, ErrUpdateRolledBack) {
+		t.Fatalf("VerifyPending() error = %v, want a non-rollback failure", err)
+	}
+	if host.rolledBack != 0 {
+		t.Errorf("rolled back %d times with no previous release to roll back to", host.rolledBack)
+	}
+	job, _ := jobs.Get("update-1")
+	if job.State != Failed || strings.Contains(job.Message, "UPDATE_ROLLED_BACK") {
+		t.Errorf("job = %#v, want failed without falsely claiming a rollback happened", job)
+	}
+	if _, ok, _ := LoadPending(path); ok {
+		t.Error("marker must be cleared even when there is nothing to roll back to")
+	}
+}
+
+func TestVerifyPendingReportsRollbackFailure(t *testing.T) {
+	host := newHost()
+	host.healthErr = errors.New("kismet is not active")
+	host.rollbackErr = errors.New("symlink busy")
+	path := filepath.Join(t.TempDir(), "pending.json")
+	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewMemoryJobs()
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+
+	_, err := v.VerifyPending()
+	if err == nil || errors.Is(err, ErrUpdateRolledBack) {
+		t.Fatalf("VerifyPending() error = %v, want a rollback-failed error", err)
+	}
+	job, _ := jobs.Get("update-1")
+	if job.State != Failed || !strings.Contains(job.Message, "rollback failed") {
+		t.Errorf("job = %#v, want it to record the rollback failure", job)
+	}
+	if _, ok, _ := LoadPending(path); ok {
+		t.Error("marker must be cleared even when the rollback itself fails")
+	}
+}
+
+func TestVerifyPendingRecordsAndClearsBeforeCallingRollback(t *testing.T) {
+	// Rollback ends in a service restart that SIGTERMs this very process, so
+	// anything scheduled to run after the call may never execute on a real
+	// Pi. The job record and the marker clear must happen before Rollback is
+	// invoked, not after.
+	host := newHost()
+	host.healthErr = errors.New("kismet is not active")
+	host.active = "v2"
+	path := filepath.Join(t.TempDir(), "pending.json")
+	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewMemoryJobs()
+	var sawState State
+	var sawMarkerPresent bool
+	host.rollbackHook = func() {
+		job, _ := jobs.Get("update-1")
+		sawState = job.State
+		_, ok, _ := LoadPending(path)
+		sawMarkerPresent = ok
+	}
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+
+	if _, err := v.VerifyPending(); !errors.Is(err, ErrUpdateRolledBack) {
+		t.Fatalf("VerifyPending() error = %v, want ErrUpdateRolledBack", err)
+	}
+	if sawState != Failed {
+		t.Errorf("job state at the moment Rollback was called = %s, want Failed", sawState)
+	}
+	if sawMarkerPresent {
+		t.Error("marker was still present when Rollback was called")
+	}
+}
+
+func TestVerifyPendingDoesNotDowngradeAnAlreadySucceededJob(t *testing.T) {
+	// Simulates a crash between recording success and clearing the marker:
+	// the marker survives with Attempts=1, but the job already shows
+	// Succeeded. The next boot's abandoned-attempt handling must not
+	// overwrite that with Failed.
+	host := newHost()
+	path := filepath.Join(t.TempDir(), "pending.json")
+	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1", Attempts: 1}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewMemoryJobs()
+	jobs.Put(Job{ID: "update-1", Kind: "update", State: Succeeded, Completed: map[string]bool{}})
+	v := NewVerifier(host, jobs, path, time.Second)
+
+	if _, err := v.VerifyPending(); err != nil {
+		t.Fatalf("VerifyPending() error = %v, want nil when the job already succeeded", err)
+	}
+	job, _ := jobs.Get("update-1")
+	if job.State != Succeeded {
+		t.Errorf("job state = %s, want it to remain Succeeded", job.State)
+	}
+	if _, ok, _ := LoadPending(path); ok {
+		t.Error("marker must still be cleared")
+	}
+}

@@ -11,6 +11,13 @@ import (
 // marker is cleared and whatever release is linked keeps running.
 var ErrVerificationAbandoned = errors.New("pending release verification abandoned after a prior attempt")
 
+// ErrNoPreviousRelease means a staged release failed its health check but
+// there is no prior release recorded to fall back to (the first release ever
+// pushed to a Pi, or ActiveRelease() returned "" at activation time).
+// Rolling back to "" would resolve to the releases directory itself rather
+// than a real release and brick the host, so no rollback is attempted.
+var ErrNoPreviousRelease = errors.New("staged release failed verification and there is no previous release to roll back to")
+
 // Verifier runs at agent start, before the control plane serves. It is the
 // other half of activation: staging and symlink-flipping happen before a
 // restart, and this decides whether that release gets to stay. Verification
@@ -39,6 +46,17 @@ func (v *Verifier) VerifyPending() (Pending, error) {
 		// (e.g. the watchdog killed the process mid-check). Retrying would
 		// risk an endless restart loop, so give up rather than try again or
 		// roll back a release that may in fact be fine.
+		//
+		// One exception: if the health check actually succeeded and only the
+		// marker cleanup was interrupted (crash between record() and
+		// ClearPending in the success path below), the job already shows
+		// Succeeded. Don't downgrade a good result to Failed — just finish
+		// the interrupted cleanup.
+		if pending.JobID != "" {
+			if job, ok := v.jobs.Get(pending.JobID); ok && job.State == Succeeded {
+				return pending, ClearPending(v.markerPath)
+			}
+		}
 		v.record(pending, Failed, "update verification abandoned; release left as-is")
 		_ = ClearPending(v.markerPath)
 		return pending, fmt.Errorf("%w (version %s)", ErrVerificationAbandoned, pending.Version)
@@ -52,13 +70,27 @@ func (v *Verifier) VerifyPending() (Pending, error) {
 	}
 
 	if err := v.healthy(); err != nil {
+		if pending.Previous == "" {
+			// Nothing recorded to fall back to: rolling back would target
+			// the releases directory itself and brick the host, so don't.
+			v.record(pending, Failed, fmt.Sprintf("health check failed: %v; no previous release to roll back to, release left as-is", err))
+			_ = ClearPending(v.markerPath)
+			return pending, fmt.Errorf("%w: %v", ErrNoPreviousRelease, err)
+		}
+
+		// Rollback ends in a service restart that SIGTERMs this very
+		// process, so anything after the call may never run on a real Pi.
+		// Record the outcome and clear the marker before calling it, not
+		// after — otherwise a successful rollback looks, to the next boot
+		// and to the operator's job store, like an abandoned attempt.
+		v.record(pending, Failed, "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored")
+		if clearErr := ClearPending(v.markerPath); clearErr != nil {
+			return pending, clearErr
+		}
 		if rollbackErr := v.host.Rollback(pending.Previous); rollbackErr != nil {
 			v.record(pending, Failed, fmt.Sprintf("health check failed: %v; rollback failed: %v", err, rollbackErr))
-			_ = ClearPending(v.markerPath)
 			return pending, fmt.Errorf("rollback failed: %w", rollbackErr)
 		}
-		v.record(pending, Failed, "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored")
-		_ = ClearPending(v.markerPath)
 		return pending, ErrUpdateRolledBack
 	}
 

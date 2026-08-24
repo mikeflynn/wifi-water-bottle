@@ -8,6 +8,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -267,6 +268,12 @@ func (h *Host) Rollback(version string) error { return h.switchTo(version) }
 // mechanical operation; the distinction is which caller (updater vs. failed
 // health check) invokes it.
 func (h *Host) switchTo(version string) error {
+	if version == "" {
+		// filepath.Join(releasesDir, "") cleans to releasesDir itself, which
+		// os.Stat finds happily — that would point "current" at a directory
+		// with no binary in it, bricking the Pi. Refuse outright.
+		return errors.New("switchTo: empty version")
+	}
 	target := filepath.Join(h.releasesDir, version)
 	if _, err := os.Stat(target); err != nil {
 		return fmt.Errorf("release %s is not staged: %w", version, err)

@@ -198,3 +198,27 @@ func TestStageActivateActiveReleaseRoundTrip(t *testing.T) {
 		t.Fatalf("ActiveRelease() after failed activate = %q, want v2 (unchanged)", got)
 	}
 }
+
+func TestRollbackRejectsEmptyVersion(t *testing.T) {
+	// filepath.Join(releasesDir, "") cleans to releasesDir itself, which
+	// os.Stat finds happily — that would point "current" at a directory with
+	// no binary in it and brick the host. Must be refused outright.
+	releasesDir := t.TempDir()
+	currentLink := filepath.Join(t.TempDir(), "current")
+	runner := &fakeRunner{}
+	h := New(WithCommandRunner(runner), WithReleasesDir(releasesDir), WithCurrentLink(currentLink))
+
+	if err := h.Stage("v2", []byte("release-bytes")); err != nil {
+		t.Fatalf("Stage() error = %v", err)
+	}
+	if err := h.Activate("v2"); err != nil {
+		t.Fatalf("Activate() error = %v", err)
+	}
+
+	if err := h.Rollback(""); err == nil {
+		t.Fatal("expected Rollback(\"\") to fail")
+	}
+	if got := h.ActiveRelease(); got != "v2" {
+		t.Fatalf("ActiveRelease() after rejected rollback = %q, want v2 (unchanged)", got)
+	}
+}

@@ -8,22 +8,24 @@ import (
 )
 
 type fakeHost struct {
-	arch       string
-	bookworm   bool
-	storageMB  int
-	ethernet   bool
-	radios     int
-	gps        bool
-	configs    map[string]string
-	backups    []string
-	commands   []string
-	healthErr  error
-	healthHook func()
-	payload    []byte
-	staged     []string
-	active     string
-	activated  []string
-	rolledBack int
+	arch         string
+	bookworm     bool
+	storageMB    int
+	ethernet     bool
+	radios       int
+	gps          bool
+	configs      map[string]string
+	backups      []string
+	commands     []string
+	healthErr    error
+	healthHook   func()
+	payload      []byte
+	staged       []string
+	active       string
+	activated    []string
+	rolledBack   int
+	rollbackHook func()
+	rollbackErr  error
 }
 
 func (h *fakeHost) Architecture() string              { return h.arch }
@@ -55,7 +57,17 @@ func (h *fakeHost) Activate(version string) error {
 	h.active = version
 	return nil
 }
-func (h *fakeHost) Rollback(version string) error { h.rolledBack++; h.active = version; return nil }
+func (h *fakeHost) Rollback(version string) error {
+	if h.rollbackHook != nil {
+		h.rollbackHook()
+	}
+	h.rolledBack++
+	if h.rollbackErr != nil {
+		return h.rollbackErr
+	}
+	h.active = version
+	return nil
+}
 
 func newHost() *fakeHost {
 	return &fakeHost{arch: "arm64", bookworm: true, storageMB: 4096, ethernet: true, radios: 1, gps: true, configs: map[string]string{}}

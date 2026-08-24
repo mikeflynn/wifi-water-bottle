@@ -66,7 +66,18 @@ func WritePending(path string, p Pending) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := os.Rename(name, path); err != nil {
+		return err
+	}
+	// The persist-before-check invariant that verification relies on only
+	// holds if the rename survives a power cut, not just a process crash.
+	// fsync the parent directory so the rename is durable, not just visible.
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func ClearPending(path string) error {
