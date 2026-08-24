@@ -149,6 +149,28 @@ func (e *safeEncoder) encodeNoNewline(v any) error {
 	return err
 }
 
+// encodeBlobResponse writes v as JSON with no trailing delimiter, exactly
+// like encodeNoNewline, and then writes the raw blob bytes that follow it —
+// all under one held lock. A connection with an events_subscribe goroutine
+// still running (see the "events_subscribe" case in dispatch) shares this
+// same conn/enc pair, and that goroutine calls Encode for every event frame
+// it forwards; without holding the lock across the header-plus-blob write,
+// an event frame could be interleaved between them, or in the middle of the
+// blob itself, corrupting the capture on the wire. It does not call
+// encodeNoNewline (which takes the lock itself) to avoid deadlocking here.
+func (e *safeEncoder) encodeBlobResponse(v any, src io.Reader, size int64) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, err := e.conn.Write(data); err != nil {
+		return err
+	}
+	return SendBlob(e.conn, src, size)
+}
+
 type bufferedConn struct {
 	net.Conn
 	reader *bufio.Reader
@@ -266,10 +288,20 @@ func (s *Server) handle(conn net.Conn) {
 			}
 			reader, file, err := s.handler.CaptureOpen(context.Background(), request.Name)
 			if err != nil {
-				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: err.Error()})
+				// err can wrap an *fs.PathError from os.OpenFile or
+				// filepath.EvalSymlinks (see captures.Store.Open), which
+				// embeds the resolved server-side path. Only the name the
+				// client itself supplied is safe to put on the wire; err
+				// would go to a server-side log here if bottle-agent had one.
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: fmt.Sprintf("open capture %q failed", request.Name)})
 				return
 			}
 			defer reader.Close()
+
+			if file.SizeBytes > maxCaptureBytes {
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: fmt.Sprintf("capture %q is %d bytes, over the %d byte fetch limit", file.Name, file.SizeBytes, maxCaptureBytes)})
+				return
+			}
 
 			// The digest goes in the header because after the raw switch
 			// there is no channel left to report an error on.
@@ -279,10 +311,7 @@ func (s *Server) handle(conn net.Conn) {
 				return
 			}
 			header, _ := json.Marshal(BlobHeader{Name: file.Name, SizeBytes: file.SizeBytes, SHA256: sum})
-			if err := enc.encodeNoNewline(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: header}); err != nil {
-				return
-			}
-			_ = SendBlob(conn, bytes.NewReader(payload), file.SizeBytes)
+			_ = enc.encodeBlobResponse(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: header}, bytes.NewReader(payload), file.SizeBytes)
 			return
 		}
 		if s.dispatch(context.Background(), enc, req) {
@@ -344,9 +373,17 @@ func (s *Server) dispatch(ctx context.Context, enc *safeEncoder, req wireMessage
 	}
 	return false
 }
+
+// maxCaptureBytes caps how large a capture hashedCapture will read into
+// memory in one go, so a huge .wiglecsv can't OOM the Pi. 256 MiB matches the
+// declared-size cap the design doc specifies for the (not yet implemented)
+// release-push direction, kept consistent here rather than picked fresh.
+const maxCaptureBytes = 256 << 20
+
 // hashedCapture reads a capture into memory so its digest can be sent in the
-// header before the bytes. Capture files are tens of megabytes at most; the
-// alternative is reading the file twice and risking a change between passes.
+// header before the bytes. The caller has already refused anything over
+// maxCaptureBytes before this is called; the alternative to buffering the
+// whole file is reading it twice and risking a change between passes.
 func hashedCapture(reader io.Reader, size int64) ([]byte, string, error) {
 	payload, err := io.ReadAll(io.LimitReader(reader, size))
 	if err != nil {

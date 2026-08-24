@@ -6,7 +6,9 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"path/filepath"
 	"strings"
@@ -349,9 +351,99 @@ func TestTunnelForwardsBrowserBytesToKismetUnaltered(t *testing.T) {
 	}
 }
 
+// TestCaptureFetchIsNotCorruptedByAConcurrentEventSubscription pins down that
+// the capture_fetch blob write is serialised against events_subscribe's
+// goroutine on the same connection. events_subscribe hands its own goroutine
+// a reference to the shared safeEncoder and streams event frames through it
+// for as long as the connection lives; capture_fetch runs on the connection's
+// main read-loop goroutine. If the blob write does not hold the same lock the
+// event goroutine's Encode calls use, an event frame written by io.Copy's
+// internal chunking (SendBlob calls conn.Write in ~32 KiB pieces for a large
+// blob) can land in the middle of the capture bytes, corrupting it — the
+// SHA-256 the header declared would then no longer match what arrives.
+func TestCaptureFetchIsNotCorruptedByAConcurrentEventSubscription(t *testing.T) {
+	// Bigger than io.Copy's internal 32 KiB buffer, so SendBlob is forced to
+	// make several conn.Write calls rather than one — the fixed code holds a
+	// single lock across all of them, but a broken implementation gives the
+	// event goroutine a window to interleave between two of those writes.
+	body := strings.Repeat("wardrive-observation-row\n", 6000) // ~150 KB
+	handler := &eventingHandler{fakeHandler: fakeHandler{captureBody: body}, eventCount: 2000, started: make(chan struct{})}
+	client, cleanup := newTestConnection(t, handler, nil)
+	defer cleanup()
+
+	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "events-1", Op: "events_subscribe"}); err != nil {
+		t.Fatal(err)
+	}
+	// Give the subscription goroutine a head start so events are already in
+	// flight by the time the capture_fetch request below is decoded.
+	<-handler.started
+
+	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "fetch-1",
+		Op: "capture_fetch", Payload: json.RawMessage(`{"name":"Kismet-1.wiglecsv"}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Frames arriving on the wire are a mix of "event" messages and the one
+	// "response" (blob header) message; skip events until the header shows up.
+	var header BlobHeader
+	for {
+		var m wireMessage
+		if err := client.dec.Decode(&m); err != nil {
+			t.Fatalf("decode frame: %v", err)
+		}
+		if m.Type == "event" {
+			continue
+		}
+		if m.Type != "response" || m.ID != "fetch-1" || !m.OK {
+			t.Fatalf("unexpected frame while waiting for capture header: %+v", m)
+		}
+		if err := json.Unmarshal(m.Payload, &header); err != nil {
+			t.Fatalf("decode header: %v", err)
+		}
+		break
+	}
+
+	var got bytes.Buffer
+	stream := io.MultiReader(client.dec.Buffered(), client.conn)
+	if err := ReceiveBlob(stream, header.SizeBytes, header.SHA256, &got); err != nil {
+		t.Fatalf("ReceiveBlob() error = %v (capture bytes were corrupted by the concurrent event stream)", err)
+	}
+	if got.String() != body {
+		t.Fatalf("capture bytes were altered by the concurrent event stream (got %d bytes, want %d)", got.Len(), len(body))
+	}
+}
+
+// eventingHandler streams a burst of events continuously while a
+// capture_fetch is expected to run concurrently on the same connection.
+type eventingHandler struct {
+	fakeHandler
+	eventCount int
+	started    chan struct{}
+}
+
+func (h *eventingHandler) Events(ctx context.Context, _ uint64) (<-chan Event, error) {
+	out := make(chan Event, 1)
+	go func() {
+		defer close(out)
+		for i := 0; i < h.eventCount; i++ {
+			select {
+			case out <- Event{Sequence: uint64(i), Kind: "wifi_seen", Source: "kismet"}:
+				if i == 0 {
+					close(h.started)
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
 type fakeHandler struct {
-	captures    []captures.File
-	captureBody string
+	captures            []captures.File
+	captureBody         string
+	captureSizeOverride int64
+	openErr             error
 }
 type gapHandler struct{ fakeHandler }
 
@@ -371,9 +463,72 @@ func (gapHandler) Events(context.Context, uint64) (<-chan Event, error) {
 }
 func (h fakeHandler) Captures(context.Context) ([]captures.File, error) { return h.captures, nil }
 func (h fakeHandler) CaptureOpen(_ context.Context, name string) (io.ReadCloser, captures.File, error) {
+	if h.openErr != nil {
+		return nil, captures.File{}, h.openErr
+	}
 	if h.captureBody == "" {
 		return nil, captures.File{}, errors.New("no such capture")
 	}
-	file := captures.File{Name: name, SizeBytes: int64(len(h.captureBody))}
+	size := h.captureSizeOverride
+	if size == 0 {
+		size = int64(len(h.captureBody))
+	}
+	file := captures.File{Name: name, SizeBytes: size}
 	return io.NopCloser(strings.NewReader(h.captureBody)), file, nil
+}
+
+// TestCaptureFetchRefusesACaptureOverTheSizeCap pins down that hashedCapture's
+// size cap is checked (and refused with a clear error) before any bytes are
+// read, using a handler that reports a declared size over maxCaptureBytes
+// while backing it with a tiny actual body — if the server read the body
+// before checking the cap, this would pass despite the guard being absent,
+// since there would be nothing large to OOM on in a test.
+func TestCaptureFetchRefusesACaptureOverTheSizeCap(t *testing.T) {
+	client, cleanup := newTestConnection(t, &fakeHandler{captureBody: "small", captureSizeOverride: maxCaptureBytes + 1}, nil)
+	defer cleanup()
+
+	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "fetch-big",
+		Op: "capture_fetch", Payload: json.RawMessage(`{"name":"huge.wiglecsv"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	var response wireMessage
+	if err := client.dec.Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.OK {
+		t.Fatal("expected an error response for an oversized capture")
+	}
+	if response.Error == "" {
+		t.Fatal("expected a non-empty refusal message")
+	}
+}
+
+// TestCaptureFetchScrubsTheServerSidePathFromOpenErrors pins down that a
+// CaptureOpen error is not forwarded to the client verbatim: os.OpenFile and
+// filepath.EvalSymlinks both produce *fs.PathError values that embed the
+// resolved server-side path, and that path must never reach the wire. The
+// response should name only what the client itself supplied.
+func TestCaptureFetchScrubsTheServerSidePathFromOpenErrors(t *testing.T) {
+	const serverPath = "/var/lib/bottle-agent/captures/Kismet-1.wiglecsv"
+	client, cleanup := newTestConnection(t, &fakeHandler{openErr: fmt.Errorf("resolve capture %q: %w", "Kismet-1.wiglecsv",
+		&fs.PathError{Op: "open", Path: serverPath, Err: errors.New("no such file or directory")})}, nil)
+	defer cleanup()
+
+	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "fetch-scrub",
+		Op: "capture_fetch", Payload: json.RawMessage(`{"name":"Kismet-1.wiglecsv"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	var response wireMessage
+	if err := client.dec.Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.OK {
+		t.Fatal("expected an error response")
+	}
+	if strings.Contains(response.Error, serverPath) || strings.Contains(response.Error, "/var/lib") {
+		t.Fatalf("server-side path leaked into client-facing error: %q", response.Error)
+	}
+	if !strings.Contains(response.Error, "Kismet-1.wiglecsv") {
+		t.Fatalf("expected the client-supplied name in the error, got %q", response.Error)
+	}
 }
