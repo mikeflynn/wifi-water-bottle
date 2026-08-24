@@ -98,7 +98,16 @@ trap 'rm -rf "$WORK"' EXIT
 step "Building bottle-agent for linux/arm64"
 (cd bottle-agent && GOOS=linux GOARCH=arm64 go build -o "$WORK/bottle-agent" .)
 
-export RELEASE_VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo bootstrap)"
+# Used as a directory name under /opt/bottle-agent/releases and interpolated
+# into the remote ssh command line below, so it's restricted to a safe
+# character set rather than trusted verbatim: `git describe` output is
+# usually fine (e.g. v1.2.3-4-gabc1234-dirty) but tag names aren't
+# guaranteed not to contain spaces or quotes.
+RELEASE_VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo bootstrap)"
+if ! [[ "$RELEASE_VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+	echo "warning: git describe output '$RELEASE_VERSION' has unexpected characters; using 'bootstrap' instead" >&2
+	RELEASE_VERSION="bootstrap"
+fi
 
 step "Copying files to $TARGET:~/$REMOTE_DIR"
 ssh "$TARGET" "mkdir -p ~/$REMOTE_DIR"
@@ -111,11 +120,14 @@ scp -q "$WORK/bottle-agent" \
 step "Running bootstrap on the Pi"
 # SSH_CONNECTION is expanded by the login shell before sudo strips it, so the
 # remote script can tell whether it is about to reconfigure the interface
-# we're connected over. RELEASE_VERSION is passed explicitly on the remote
-# command line — ssh does not forward arbitrary environment variables by
-# default, so exporting it locally is not enough.
+# we're connected over. The release version travels as a --release-version
+# flag rather than an environment variable: sudo's default env_reset strips
+# unrecognized environment variables (including ones set via
+# `sudo VAR=val cmd`) unless sudoers explicitly allows them, so a plain Pi
+# with default sudoers would silently refuse the variable and the remote
+# script would never see it.
 ssh -t "$TARGET" \
-	"chmod +x ~/$REMOTE_DIR/pi-bootstrap-remote.sh && sudo RELEASE_VERSION='$RELEASE_VERSION' ~/$REMOTE_DIR/pi-bootstrap-remote.sh --profile '$PROFILE' --iface '$IFACE' --ssh-peer \"\${SSH_CONNECTION%% *}\""
+	"chmod +x ~/$REMOTE_DIR/pi-bootstrap-remote.sh && sudo ~/$REMOTE_DIR/pi-bootstrap-remote.sh --profile '$PROFILE' --iface '$IFACE' --release-version '$RELEASE_VERSION' --ssh-peer \"\${SSH_CONNECTION%% *}\""
 
 step "Retrieving profile '$PROFILE'"
 # tar over SSH rather than scp: the profile files are root-owned mode 0600.

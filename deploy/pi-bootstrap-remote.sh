@@ -16,6 +16,7 @@ set -euo pipefail
 
 PROFILE="laptop-profile"
 IFACE="eth0"
+RELEASE_VERSION="bootstrap"
 CON_NAME="bottle-agent-link"
 PROFILE_DIR="/var/lib/bottle-agent/profiles"
 SSH_PEER="${SSH_CONNECTION%% *}"
@@ -23,14 +24,18 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
 	cat <<'EOF'
-usage: sudo pi-bootstrap-remote.sh [--profile NAME] [--iface IFACE] [--ssh-peer IP]
+usage: sudo pi-bootstrap-remote.sh [--profile NAME] [--iface IFACE] [--ssh-peer IP] [--release-version VERSION]
 
-  --profile NAME   laptop profile to issue and pair (default: laptop-profile)
-  --iface IFACE    interface for the direct link (default: eth0)
-  --ssh-peer IP    address this session arrived from; used to avoid
-                   reconfiguring the interface you are connected over.
-                   Defaults to $SSH_CONNECTION, which sudo usually strips —
-                   bootstrap-pi.sh passes it explicitly.
+  --profile NAME          laptop profile to issue and pair (default: laptop-profile)
+  --iface IFACE           interface for the direct link (default: eth0)
+  --ssh-peer IP           address this session arrived from; used to avoid
+                          reconfiguring the interface you are connected over.
+                          Defaults to $SSH_CONNECTION, which sudo usually strips —
+                          bootstrap-pi.sh passes it explicitly.
+  --release-version NAME  release directory name under /opt/bottle-agent/releases
+                          (default: bootstrap). bootstrap-pi.sh passes the
+                          output of `git describe`; sudo strips environment
+                          variables by default, so this travels as a flag.
 EOF
 }
 
@@ -46,6 +51,10 @@ while [ $# -gt 0 ]; do
 		;;
 	--ssh-peer)
 		SSH_PEER="${2-}"
+		shift 2
+		;;
+	--release-version)
+		RELEASE_VERSION="${2:?--release-version needs a value}"
 		shift 2
 		;;
 	-h | --help)
@@ -81,7 +90,7 @@ if systemctl is-active --quiet bottle-agent; then
 fi
 
 step "Installing the agent binary into the release layout"
-RELEASE="${RELEASE_VERSION:-bootstrap}"
+RELEASE="$RELEASE_VERSION"
 install -d -m 0755 "/opt/bottle-agent/releases/$RELEASE"
 install -m 0755 "$SRC_DIR/bottle-agent" "/opt/bottle-agent/releases/$RELEASE/bottle-agent"
 ln -sfn "/opt/bottle-agent/releases/$RELEASE" /opt/bottle-agent/current.tmp
