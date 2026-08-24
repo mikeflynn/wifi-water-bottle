@@ -18,6 +18,7 @@ type fakeHost struct {
 	backups    []string
 	commands   []string
 	healthErr  error
+	healthHook func()
 	payload    []byte
 	staged     []string
 	active     string
@@ -37,7 +38,12 @@ func (h *fakeHost) Run(_ context.Context, command string) error {
 	h.commands = append(h.commands, command)
 	return nil
 }
-func (h *fakeHost) HealthCheck() error                                { return h.healthErr }
+func (h *fakeHost) HealthCheck() error {
+	if h.healthHook != nil {
+		h.healthHook()
+	}
+	return h.healthErr
+}
 func (h *fakeHost) Fetch(_ context.Context, _ string) ([]byte, error) { return h.payload, nil }
 func (h *fakeHost) Stage(version string, _ []byte) error {
 	h.staged = append(h.staged, version)
