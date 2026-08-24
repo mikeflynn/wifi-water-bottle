@@ -30,10 +30,14 @@ type Verifier struct {
 	markerPath string
 	window     time.Duration
 	interval   time.Duration
+	// clear defaults to ClearPending. It's a field (not a direct call) so
+	// tests can make it fail deterministically to pin the invariant that a
+	// failure here must never skip an already-decided Rollback.
+	clear func(string) error
 }
 
 func NewVerifier(host Host, jobs Jobs, markerPath string, window time.Duration) *Verifier {
-	return &Verifier{host: host, jobs: jobs, markerPath: markerPath, window: window, interval: time.Second}
+	return &Verifier{host: host, jobs: jobs, markerPath: markerPath, window: window, interval: time.Second, clear: ClearPending}
 }
 
 func (v *Verifier) VerifyPending() (Pending, error) {
@@ -54,11 +58,11 @@ func (v *Verifier) VerifyPending() (Pending, error) {
 		// the interrupted cleanup.
 		if pending.JobID != "" {
 			if job, ok := v.jobs.Get(pending.JobID); ok && job.State == Succeeded {
-				return pending, ClearPending(v.markerPath)
+				return pending, v.clear(v.markerPath)
 			}
 		}
 		v.record(pending, Failed, "update verification abandoned; release left as-is")
-		_ = ClearPending(v.markerPath)
+		_ = v.clear(v.markerPath)
 		return pending, fmt.Errorf("%w (version %s)", ErrVerificationAbandoned, pending.Version)
 	}
 
@@ -74,7 +78,7 @@ func (v *Verifier) VerifyPending() (Pending, error) {
 			// Nothing recorded to fall back to: rolling back would target
 			// the releases directory itself and brick the host, so don't.
 			v.record(pending, Failed, fmt.Sprintf("health check failed: %v; no previous release to roll back to, release left as-is", err))
-			_ = ClearPending(v.markerPath)
+			_ = v.clear(v.markerPath)
 			return pending, fmt.Errorf("%w: %v", ErrNoPreviousRelease, err)
 		}
 
@@ -84,18 +88,25 @@ func (v *Verifier) VerifyPending() (Pending, error) {
 		// after — otherwise a successful rollback looks, to the next boot
 		// and to the operator's job store, like an abandoned attempt.
 		v.record(pending, Failed, "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored")
-		if clearErr := ClearPending(v.markerPath); clearErr != nil {
-			return pending, clearErr
-		}
+		// A failure here must not skip the rollback below: once we've
+		// decided to roll back and said so in the job store, Rollback is
+		// always attempted, even if clearing the marker itself failed (the
+		// same flaky-storage conditions this hardening exists for could
+		// cause exactly that). Fold the clear error into what's returned
+		// rather than short-circuiting on it.
+		clearErr := v.clear(v.markerPath)
 		if rollbackErr := v.host.Rollback(pending.Previous); rollbackErr != nil {
 			v.record(pending, Failed, fmt.Sprintf("health check failed: %v; rollback failed: %v", err, rollbackErr))
 			return pending, fmt.Errorf("rollback failed: %w", rollbackErr)
+		}
+		if clearErr != nil {
+			return pending, fmt.Errorf("rolled back but failed to clear marker: %w", clearErr)
 		}
 		return pending, ErrUpdateRolledBack
 	}
 
 	v.record(pending, Succeeded, "update activated and verified after restart")
-	return pending, ClearPending(v.markerPath)
+	return pending, v.clear(v.markerPath)
 }
 
 // healthy retries within the window: Kismet and gpsd may still be starting

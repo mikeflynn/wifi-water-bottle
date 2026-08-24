@@ -197,6 +197,43 @@ func TestVerifyPendingRecordsAndClearsBeforeCallingRollback(t *testing.T) {
 	}
 }
 
+func TestVerifyPendingStillRollsBackWhenClearingTheMarkerFails(t *testing.T) {
+	// Once we've decided to roll back and recorded it in the job store,
+	// Rollback must always be attempted — even if clearing the marker fails
+	// (the exact flaky-storage conditions this hardening exists for). The
+	// old code returned early on a ClearPending error and skipped Rollback
+	// entirely, silently leaving the bad release active while the job store
+	// falsely claimed it had been restored.
+	host := newHost()
+	host.healthErr = errors.New("kismet is not active")
+	host.active = "v2"
+	path := filepath.Join(t.TempDir(), "pending.json")
+	if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewMemoryJobs()
+	var rollbackCalled bool
+	host.rollbackHook = func() { rollbackCalled = true }
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	v.clear = func(string) error { return errors.New("remove pending.json: read-only file system") }
+
+	_, err := v.VerifyPending()
+
+	if !rollbackCalled {
+		t.Fatal("Rollback was not called after clearing the marker failed")
+	}
+	if host.active != "v1" {
+		t.Errorf("active = %q, want the previous release restored despite the clear failure", host.active)
+	}
+	if err == nil {
+		t.Error("VerifyPending() error = nil, want an error surfacing the clear failure")
+	}
+	job, _ := jobs.Get("update-1")
+	if job.State != Failed || !strings.Contains(job.Message, "UPDATE_ROLLED_BACK") {
+		t.Errorf("job = %#v, want it to still record the rollback despite the clear failure", job)
+	}
+}
+
 func TestVerifyPendingDoesNotDowngradeAnAlreadySucceededJob(t *testing.T) {
 	// Simulates a crash between recording success and clearing the marker:
 	// the marker survives with Attempts=1, but the job already shows
