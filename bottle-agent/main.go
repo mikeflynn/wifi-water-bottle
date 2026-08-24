@@ -34,6 +34,10 @@ const (
 	clientValidity = 5 * 365 * 24 * time.Hour
 )
 
+// version identifies the running build. It defaults to "dev" for local and
+// test builds; release builds set it via -ldflags "-X main.version=...".
+var version = "dev"
+
 // paths locates every file bottle-agent reads or writes. defaultPaths()
 // points at the real production locations; tests construct a paths value
 // pointing at a t.TempDir() instead, so the setup/run wiring logic is
@@ -158,6 +162,11 @@ func startService(p paths) (*controlplane.Server, error) {
 		return siteconfig.ReadCredentials(siteconfig.DefaultConfig(nil).SitePath)
 	})
 	handler.SetCaptureStore(captures.Store{Dir: siteconfig.DefaultConfig(nil).LogDir})
+	// Read on each Status call, so an activation that lands on disk (and the
+	// restart it triggers) surfaces without a further restart of its own.
+	handler.SetReleaseInfo(func() (string, string, *controlplane.UpdateOutcome) {
+		return version, h.ActiveRelease(), nil
+	})
 
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {

@@ -44,7 +44,23 @@ type Status struct {
 	// exchange. Display only — never logged or persisted.
 	KismetUsername string `json:"kismet_username,omitempty"`
 	KismetPassword string `json:"kismet_password,omitempty"`
+	// Version, ActiveRelease, and LastUpdate make an update's outcome
+	// observable after the fact: activating a new release restarts the
+	// agent, so the laptop's original update request never gets a reply.
+	Version       string         `json:"version,omitempty"`
+	ActiveRelease string         `json:"active_release,omitempty"`
+	LastUpdate    *UpdateOutcome `json:"last_update,omitempty"`
 }
+
+// UpdateOutcome is the result of the most recent update attempt, including one
+// that rolled back — the laptop cannot see this any other way, because the
+// agent restarts mid-update and the original response never arrives.
+type UpdateOutcome struct {
+	Version string `json:"version"`
+	State   string `json:"state"`
+	Message string `json:"message"`
+}
+
 type Event struct{ model.Event }
 
 type wireMessage struct {

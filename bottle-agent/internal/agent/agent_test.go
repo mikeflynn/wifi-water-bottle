@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 )
@@ -198,6 +199,36 @@ func TestStatusOmitsKismetCredentialsBeforeConfiguration(t *testing.T) {
 	}
 	if status.KismetUsername != "" || status.KismetPassword != "" {
 		t.Errorf("status = %#v, want empty credentials on an unconfigured Pi", status)
+	}
+}
+
+func TestStatusReportsTheRunningVersionAndLastUpdate(t *testing.T) {
+	h, _, _ := newHandler()
+	h.SetReleaseInfo(func() (string, string, *controlplane.UpdateOutcome) {
+		return "v0.2.0", "v0.2.0", &controlplane.UpdateOutcome{Version: "v0.2.0", State: "succeeded", Message: "activated"}
+	})
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.Version != "v0.2.0" || status.ActiveRelease != "v0.2.0" {
+		t.Errorf("status = %#v", status)
+	}
+	if status.LastUpdate == nil || status.LastUpdate.State != "succeeded" {
+		t.Errorf("LastUpdate = %#v", status.LastUpdate)
+	}
+}
+
+func TestStatusOmitsReleaseInfoWhenUnset(t *testing.T) {
+	h, _, _ := newHandler()
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.Version != "" || status.LastUpdate != nil {
+		t.Errorf("status = %#v, want empty release info", status)
 	}
 }
 

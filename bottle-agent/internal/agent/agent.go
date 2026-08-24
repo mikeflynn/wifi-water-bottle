@@ -45,6 +45,12 @@ type Handler struct {
 	// Zero value means "not configured yet", which lists as empty rather than
 	// erroring: a Pi that has never surveyed is a normal state.
 	captureStore captures.Store
+	// releaseInfo is read on every Status call rather than cached, so an
+	// activation that lands on disk surfaces without a restart. It is also
+	// how the laptop learns an update's outcome at all: activating a new
+	// release restarts the agent mid-request, so the original response
+	// never arrives.
+	releaseInfo func() (version, active string, last *controlplane.UpdateOutcome)
 }
 
 // SetKismetCredentials installs the source of the Kismet web login reported
@@ -55,6 +61,15 @@ func (h *Handler) SetKismetCredentials(read func() (string, string)) {
 	h.kismetCredentials = read
 }
 
+// SetReleaseInfo installs the source of the running version, active release,
+// and last update outcome reported by Status. Without it, Status simply
+// reports no release info.
+func (h *Handler) SetReleaseInfo(read func() (version, active string, last *controlplane.UpdateOutcome)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.releaseInfo = read
+}
+
 func New(provisioner *lifecycle.Provisioner, runner Runner, bus *eventbus.Bus) *Handler {
 	return &Handler{provisioner: provisioner, runner: runner, bus: bus, surveyState: "idle"}
 }
@@ -63,10 +78,14 @@ func (h *Handler) Status(context.Context) (controlplane.Status, error) {
 	h.mu.Lock()
 	survey := h.surveyState
 	read := h.kismetCredentials
+	readRelease := h.releaseInfo
 	h.mu.Unlock()
 	status := controlplane.Status{Ready: true, Survey: survey, Message: "bottle-agent running"}
 	if read != nil {
 		status.KismetUsername, status.KismetPassword = read()
+	}
+	if readRelease != nil {
+		status.Version, status.ActiveRelease, status.LastUpdate = readRelease()
 	}
 	return status, nil
 }
