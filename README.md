@@ -12,7 +12,7 @@ There is no cloud service, no SSH in the day-to-day path, and no remote shell. T
 | Path | What it is |
 | --- | --- |
 | `bottle-agent/` | The Go service that runs on the Pi: mTLS control plane, provisioning/update lifecycle, event bus, Kismet tunnel relay, local CA (`bottle-agent setup`). |
-| `bottle-tui/` | The laptop app: interactive Bubble Tea console (default), plus scripted `control` and `wigle` subcommands. |
+| `bottle-tui/` | The laptop app: interactive Bubble Tea console (default), plus scripted `control`, `captures`, and `wigle` subcommands. |
 | `deploy/` | `bootstrap-pi.sh` (one-command Pi install, run from the laptop), the remote half it runs, the systemd unit, and the dnsmasq config for the direct link. |
 | `docs/` | [Pi setup](docs/pi-setup.md), [integration status](docs/integration-status.md), [hardware test procedure](docs/pi-provision-update-test.md), [Kismet tunnel contract](docs/kismet-tunnel.md). |
 | `stl/` | Printable base and mount. |
@@ -246,7 +246,7 @@ No SSH, no Wi-Fi on the Pi. `bottle-agent` starts on boot via systemd.
 
 ## The TUI
 
-Seven screens, switched with `1`–`7`, `]`/`[` (bracket keys work even while a text field has focus), or `tab`/`shift+tab` within a form:
+Eight screens, switched with `1`–`8`, `]`/`[` (bracket keys work even while a text field has focus), or `tab`/`shift+tab` within a form:
 
 | Screen | What it does |
 | --- | --- |
@@ -256,7 +256,8 @@ Seven screens, switched with `1`–`7`, `]`/`[` (bracket keys work even while a 
 | Update | Wired to the protocol; the agent side is a stub — see [Known gaps](#known-gaps). |
 | Survey | Start/stop Kismet, with the live redacted event viewport (`p` pauses/scroll-locks). |
 | Tunnel | Kismet loopback tunnel — `t` starts, `c` closes. Shows the Pi's Kismet web login beside the URL. |
-| WiGLE | Preview / export / upload; `c` opens credential entry. |
+| WiGLE | Preview / export / upload; `c` opens credential entry. Takes a `.wiglecsv` or the JSON interchange. |
+| Captures | The Pi's capture files with size and date — `↑`/`↓` or `j`/`k` to select, `f` to fetch, `r` to refresh. |
 
 Provision, update, survey start/stop, and WiGLE upload all route through a confirm modal. Provision and update require retyping the request ID or version — matching the confirmation the Pi itself enforces server-side. `?` toggles the key hints; `q`/`ctrl+c` quits, prompting first if a tunnel is still open.
 
@@ -272,6 +273,8 @@ go run . control survey start --confirm
 go run . control logs
 go run . control survey stop --confirm
 go run . control tunnel --port 2501
+go run . control captures list
+go run . control captures fetch --name Kismet-20260822-14-02-11-1.wiglecsv
 ```
 
 Provisioning and updates require a stable request ID; re-running one that already succeeded returns the original job and executes nothing a second time.
@@ -284,15 +287,32 @@ The Kismet login is fetched from the Pi with the tunnel's Status call and shown 
 
 This is deliberately not an SSH forward and not a general-purpose tunnel: the destination is pinned at construction time and never taken from the client, the Pi side rejects any Kismet address that isn't a literal loopback, and the laptop side refuses to bind anything but `127.0.0.1`. A busy port fails with `LOCAL_PORT_UNAVAILABLE` rather than silently falling back. Full contract: [docs/kismet-tunnel.md](docs/kismet-tunnel.md).
 
-## WiGLE export and upload
+## Getting captures off the Pi
 
-`bottle-tui` reads a portable JSON array of Wi-Fi observations (`bssid`, `ssid`, `auth_mode`, `first_seen` as RFC3339, `channel`, `frequency_mhz`, `rssi`, `latitude`, `longitude`, `altitude_meters`, `accuracy_meters`). It validates records, lowercases BSSIDs, preserves supplied UTC timestamps and location metadata, and reports skipped malformed records before doing anything.
+In wardrive mode Kismet writes `.wiglecsv` files straight to `/var/lib/kismet/logs/` — WiGLE-ready, no conversion. The Captures screen (`8`) lists them newest first with size and date; `f` downloads the selected one to `~/bottle-captures/`. Scripted:
 
 ```sh
 cd bottle-tui
+go run . control captures list
+go run . control captures fetch --name Kismet-20260822-14-02-11-1.wiglecsv --out ~/bottle-captures
+```
+
+Transfers ride the same authenticated connection as everything else — no SSH, no second port. The Pi sends a header with the file's size and SHA-256, then the raw bytes; the laptop verifies the digest as it reads, writes to a temp file, and renames only after the digest matches. A failed or interrupted transfer therefore never leaves a partial capture where a later upload could pick it up.
+
+The Pi resolves the filename you send against its own listing and refuses anything else: a name containing a path separator, an absolute path, `.`/`..`, an embedded NUL, a name not currently listed, or a symlink — the capture directory comes from the Pi's own configuration and can't be steered from the laptop. Captures are never deleted automatically; prune the Pi's log directory yourself when you want the space back.
+
+## WiGLE export and upload
+
+`bottle-tui` takes either a fetched `.wiglecsv` (passed through byte-for-byte — Kismet already formatted it, and re-emitting it would only risk changing values) or a portable JSON array of Wi-Fi observations (`bssid`, `ssid`, `auth_mode`, `first_seen` as RFC3339, `channel`, `frequency_mhz`, `rssi`, `latitude`, `longitude`, `altitude_meters`, `accuracy_meters`). It validates records, lowercases BSSIDs, preserves supplied UTC timestamps and location metadata, and reports skipped malformed records before doing anything.
+
+```sh
+cd bottle-tui
+go run . wigle preview --input ~/bottle-captures/Kismet-20260822-14-02-11-1.wiglecsv
 go run . wigle preview --input capture.json
 go run . wigle export --input capture.json --output capture.wiglecsv
 ```
+
+Which path runs is decided by the `.wiglecsv` extension, and a file claiming to be CSV must start with WiGLE's `WigleWifi` preamble or it's refused — so a mislabelled file fails loudly instead of being uploaded as garbage.
 
 Output is WiGLE CSV v1.6, Wi-Fi rows only. Cell and Bluetooth rows, RCOIs, and manufacturer IDs are unsupported because the capture interchange has no reliable values for them.
 
@@ -301,19 +321,20 @@ Uploading is external disclosure. Create an API name/token at <https://wigle.net
 ```sh
 # Reads two whitespace-delimited values from stdin; neither is written to config or logs.
 go run . wigle credentials set
-go run . wigle upload --input capture.json --confirm
+go run . wigle upload --input ~/bottle-captures/Kismet-20260822-14-02-11-1.wiglecsv --confirm
 ```
 
 Upload cannot happen without `--confirm`. The client posts multipart form data to WiGLE's `/api/v2/file/upload` with HTTP Basic auth, retries only transport failures and HTTP 429/5xx (three attempts, one-second delay), and reports the transaction ID and attempt count. It does not retry other HTTP errors, so accidental duplicate submissions are avoided as far as WiGLE's non-idempotent endpoint allows.
 
-**Getting captures out of Kismet:** in wardrive mode Kismet writes `.wiglecsv` files directly to `/var/lib/kismet/logs/`, ready for WiGLE with no conversion. Pulling them to the laptop over the control plane isn't implemented yet — see [Known gaps](#known-gaps). (Kismet also ships `kismetdb_to_wiglecsv` for converting a `.kismet` SQLite log, if you capture outside wardrive mode.)
+Upload refuses a capture with no observation rows, on either input path. If you capture outside wardrive mode, Kismet ships `kismetdb_to_wiglecsv` for converting a `.kismet` SQLite log.
 
 ---
 
 ## Security model, briefly
 
 - **One port on the wire.** `bottle-agent` listens only at `10.77.0.1:7443`, TLS 1.3, mutual auth, peer certificate fingerprint checked against a local pairing allowlist. The only other thing on `eth0` is dnsmasq's DHCP on UDP/67, configured with `port=0` so it serves no DNS.
-- **No remote shell.** The RPC surface is a fixed set of typed operations: status, provision, update, survey start/stop, event subscription, tunnel. Privileged work is a narrow list of host operations, not arbitrary commands.
+- **No remote shell.** The RPC surface is a fixed set of typed operations: status, provision, update, survey start/stop, event subscription, tunnel, capture list, capture fetch. Privileged work is a narrow list of host operations, not arbitrary commands.
+- **No client-supplied paths.** Capture fetch takes a bare filename, resolves it against the Pi's own listing, and opens it with `O_NOFOLLOW` inside the directory the Pi configured. Separators, absolute paths, `.`/`..`, NULs, unlisted names, and symlinks are all refused — the laptop cannot name a file outside the Kismet log directory.
 - **Keys live in the keychain.** The laptop's CA, client certificate, and private key are imported once and afterward loaded only from the OS credential store. The Pi holds no laptop private key. Nothing in the tunnel or WiGLE paths logs credentials.
 - **Destructive actions are confirmation-gated,** server-side as well as client-side, and provisioning backs up existing config before touching it.
 
@@ -322,7 +343,7 @@ Upload cannot happen without `--confirm`. The client posts multipart form data t
 Honest list of what isn't done:
 
 - **Update is a stub.** `internal/agent.Handler.Update` returns `"update channel resolution is not implemented yet"`. `lifecycle.Updater` — digest verification, staged releases, atomic activation, health-check rollback — is written and tested, but there's no release-publishing/signing pipeline to resolve a (version, channel) pair into a signed manifest. The same gap is why `bootstrap-pi.sh` builds and pushes the binary from your laptop instead of being a `curl | bash` one-liner.
-- **Captures still have to be fetched by hand.** In wardrive mode Kismet writes `.wiglecsv` directly to `/var/lib/kismet/logs/`, so no conversion is needed — but there's no control-plane operation to pull those files to the laptop yet, and `bottle-tui wigle` currently reads only the portable JSON interchange, not a `.wiglecsv`. For now, copy the file off the Pi yourself and upload it through WiGLE's site.
+- **Nothing here has run against real hardware yet.** Capture fetch and the whole wardriver configuration path are covered by tests that stand up real TLS 1.3 mTLS connections in-process, but no Pi, radio, or GPS has been in the loop. Run [docs/pi-provision-update-test.md](docs/pi-provision-update-test.md) before trusting any of it on a drive.
 - **Hardware behavior is not covered by tests.** `internal/host` is unit-tested for *which* commands it builds, not their real effect — there's no Pi, radio, GPS, or systemd in CI, and the bootstrap shell scripts aren't unit-tested at all. Don't claim a hardware acceptance result until [docs/pi-provision-update-test.md](docs/pi-provision-update-test.md) has been run against a real, freshly set-up Pi.
 
 ## Development

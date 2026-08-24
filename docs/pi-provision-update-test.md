@@ -22,6 +22,8 @@ This procedure exercises the Pi-side lifecycle workflow after the mTLS control-p
    Verify the TUI's tunnel screen shows the Kismet web login from `Status`, and that the same credentials appear nowhere in `bottle-tui control logs`.
 5. Verify `systemctl is-active bottle-agent kismet`; verify Kismet listens only on loopback (`ss -ltnp`); verify `bottle-agent` only listens at `10.77.0.1:7443`; verify owner-only modes for config, credentials, and state. The one other service reachable on `eth0` is dnsmasq's DHCP server on UDP/67 — `port=0` in `deploy/bottle-agent-link.conf` means it must not be listening on TCP/53 or UDP/53.
 6. Re-run the same request ID after a deliberate laptop reconnect. It must return the original successful job and execute no installation steps a second time.
+7. Fetch a capture. After a survey has produced at least one `.wiglecsv`, run `control captures list` and confirm the file appears with a plausible size and modified date. Fetch it, then `diff` the downloaded copy against the file on the Pi — they must be byte-identical, and the command must report the verified digest. Confirm no `.partial-*` file is left behind in the destination directory. Then attempt `control captures fetch --name ../../etc/passwd` and confirm the Pi refuses it without disclosing a server-side path in the error.
+8. Upload path: run `wigle preview` against the fetched `.wiglecsv` and confirm the row count matches the file. Confirm `wigle upload` without `--confirm` refuses. (Only complete the upload itself if you actually intend to disclose that drive to WiGLE.)
 
 ## Already-configured Pi and retry safety
 
