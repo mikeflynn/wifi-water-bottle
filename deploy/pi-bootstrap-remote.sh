@@ -83,17 +83,26 @@ done
 
 step() { printf '\n== %s\n' "$1"; }
 
-step "Installing the agent binary and systemd unit"
-if systemctl is-active --quiet bottle-agent; then
-	echo "bottle-agent is running; stopping it to replace the binary"
-	systemctl stop bottle-agent
-fi
-
 step "Installing the agent binary into the release layout"
-RELEASE="$RELEASE_VERSION"
-install -d -m 0755 "/opt/bottle-agent/releases/$RELEASE"
-install -m 0755 "$SRC_DIR/bottle-agent" "/opt/bottle-agent/releases/$RELEASE/bottle-agent"
-ln -sfn "/opt/bottle-agent/releases/$RELEASE" /opt/bottle-agent/current.tmp
+# Unconditional: `is-active --quiet` reads false while a crash-looping unit
+# sits in "activating" backoff (Restart=on-failure), so a conditional stop
+# can miss it — systemd would then be free to re-exec the unit mid-swap and
+# burn start-limit attempts, and the later `systemctl start` would fail with
+# "start request repeated too quickly" even though the install succeeded.
+systemctl stop bottle-agent || true
+RELEASE_DIR="/opt/bottle-agent/releases/$RELEASE_VERSION"
+install -d -m 0755 "$RELEASE_DIR"
+# Install to a sibling path and rename into place rather than writing
+# "$RELEASE_DIR/bottle-agent" directly: re-running with the same
+# RELEASE_VERSION (the common case — `git describe` is stable per commit)
+# would otherwise overwrite the binary `current` already points at in
+# place. A partial write there (ENOSPC, a truncated scp) aborts under
+# set -e with the live binary truncated and no earlier release to fall back
+# to. `mv -f` within the same directory is a rename(2), so the swap is
+# atomic and a failed copy leaves the previous binary — if any — untouched.
+install -m 0755 "$SRC_DIR/bottle-agent" "$RELEASE_DIR/bottle-agent.new"
+mv -f "$RELEASE_DIR/bottle-agent.new" "$RELEASE_DIR/bottle-agent"
+ln -sfn "$RELEASE_DIR" /opt/bottle-agent/current.tmp
 mv -Tf /opt/bottle-agent/current.tmp /opt/bottle-agent/current
 # The provisioning lifecycle shells out to `bottle-agent configure` by name,
 # so PATH must resolve to whichever release is current.

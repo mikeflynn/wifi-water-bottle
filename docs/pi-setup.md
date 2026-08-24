@@ -42,8 +42,13 @@ Pis bootstrapped before this layout existed have `/usr/local/bin/bottle-agent`
 as a plain regular file. Re-running `./deploy/bootstrap-pi.sh <user>@<pi>`
 migrates them in place: it replaces that file with a symlink into
 `/opt/bottle-agent/releases/<version>/`, rewrites the systemd unit to point
-at `/opt/bottle-agent/current/bottle-agent`, and reloads/restarts the
-service. The CA, pairings, and job state are untouched.
+at `/opt/bottle-agent/current/bottle-agent`, and reloads and restarts the
+service — except when the interface step is **skipped** (SSH arriving over
+the direct `eth0` link, the exact case a migration is likely to hit): there
+the script stops the agent to replace the binary and leaves it stopped,
+printing the remaining commands, including `sudo systemctl start
+bottle-agent`, to finish from a local console or a reconnect over WiFi. The
+CA, pairings, and job state are untouched either way.
 
 ## The manual path
 
