@@ -110,6 +110,11 @@ func (s Store) Open(name string) (io.ReadCloser, File, error) {
 	// O_NOFOLLOW closes the TOCTOU window between the EvalSymlinks check above
 	// and this open: if the final path component became (or already was) a
 	// symlink, the kernel refuses it outright instead of following it.
+	// Deliberately applied to path (the unresolved, client-derived name),
+	// not resolved: the whole point is to reject path if the kernel finds a
+	// symlink there at open time, no matter what EvalSymlinks(path) reported
+	// a moment earlier — opening resolved instead would silently follow
+	// exactly the substitution this is meant to catch.
 	handle, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, File{}, fmt.Errorf("open capture %q: %w", name, err)
