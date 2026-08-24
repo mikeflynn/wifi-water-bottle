@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -106,6 +107,24 @@ func ReadCSV(r io.Reader) ([]byte, int, error) {
 		return nil, 0, errors.New("WiGLE CSV contains no observation rows")
 	}
 	return payload, rows, nil
+}
+
+// LoadCSVPayload loads an input path that is already WiGLE CSV, per
+// IsCSVInput, and returns ok=false for anything else (the portable JSON
+// interchange, decoded separately with DecodeRecords). Both the CLI and the
+// TUI's WiGLE screen route a fetched or user-supplied file through this
+// single helper so a .wiglecsv is accepted identically from either surface.
+func LoadCSVPayload(path string) (payload []byte, rows int, ok bool, err error) {
+	if !IsCSVInput(path) {
+		return nil, 0, false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	defer file.Close()
+	payload, rows, err = ReadCSV(file)
+	return payload, rows, true, err
 }
 
 func Preview(records []Record) PreviewResult {

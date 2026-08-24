@@ -45,6 +45,14 @@ type wigleModel struct {
 	previewErr  error
 	tbl         table.Model
 
+	// isCSV and csvPayload/csvRows hold the already-formed WiGLE CSV path:
+	// a fetched capture (or anything else ending .wiglecsv) is passed
+	// through unmodified rather than decoded as the portable JSON
+	// interchange, exactly like the CLI's csvPayload/wigle.LoadCSVPayload.
+	isCSV      bool
+	csvPayload []byte
+	csvRows    int
+
 	exportMsg string
 	exportErr error
 
@@ -83,10 +91,25 @@ func newWigleModel(eng *engine) wigleModel {
 type wiglePreviewMsg struct {
 	result wigle.PreviewResult
 	err    error
+
+	// isCSV, csvPayload, and csvRows carry an already-formed WiGLE CSV
+	// (a fetched capture, or anything else ending .wiglecsv) through the
+	// same pass-through path the CLI uses, instead of the JSON-decode path
+	// result/err otherwise carry.
+	isCSV      bool
+	csvPayload []byte
+	csvRows    int
 }
 
 func wiglePreviewCmd(path string) tea.Cmd {
 	return func() tea.Msg {
+		payload, rows, isCSV, err := wigle.LoadCSVPayload(path)
+		if err != nil {
+			return wiglePreviewMsg{err: err}
+		}
+		if isCSV {
+			return wiglePreviewMsg{isCSV: true, csvPayload: payload, csvRows: rows}
+		}
 		f, err := os.Open(path)
 		if err != nil {
 			return wiglePreviewMsg{err: err}
@@ -126,6 +149,22 @@ func wigleExportCmd(records []wigle.Record, outputPath string) tea.Cmd {
 	}
 }
 
+// wigleExportCSVCmd copies an already-formed WiGLE CSV payload straight to
+// outputPath, unmodified — the export-side counterpart of csvPayload's
+// pass-through, mirroring what the CLI's "export" subcommand does when its
+// input is already a .wiglecsv.
+func wigleExportCSVCmd(payload []byte, rows int, outputPath string) tea.Cmd {
+	return func() tea.Msg {
+		if outputPath == "" {
+			return wigleExportMsg{err: fmt.Errorf("output path is required")}
+		}
+		if err := os.WriteFile(outputPath, payload, 0o644); err != nil {
+			return wigleExportMsg{err: err}
+		}
+		return wigleExportMsg{path: outputPath, count: rows}
+	}
+}
+
 type wigleUploadMsg struct {
 	result wigle.UploadResult
 	err    error
@@ -147,6 +186,17 @@ func wigleUploadCmd(eng *engine, records []wigle.Record, filename string) tea.Cm
 	}
 }
 
+// wigleUploadCSVCmd uploads an already-formed WiGLE CSV payload as-is — the
+// upload-side counterpart of csvPayload's pass-through, mirroring the CLI's
+// "upload" subcommand when its input is already a .wiglecsv.
+func wigleUploadCSVCmd(eng *engine, payload []byte, filename string) tea.Cmd {
+	return func() tea.Msg {
+		uploader := wigle.Uploader{Credentials: wigleCredStoreFunc(eng.deps.LoadWigleCredentials)}
+		result, err := uploader.Upload(eng.ctx, filename, payload, true)
+		return wigleUploadMsg{result: result, err: err}
+	}
+}
+
 type wigleCredSavedMsg struct{ err error }
 
 func wigleCredSaveCmd(eng *engine, creds wigle.Credentials) tea.Cmd {
@@ -160,9 +210,10 @@ func (m wigleModel) Update(msg tea.Msg) (wigleModel, tea.Cmd) {
 	case wiglePreviewMsg:
 		m.havePreview = msg.err == nil
 		m.preview, m.previewErr = msg.result, msg.err
+		m.isCSV, m.csvPayload, m.csvRows = msg.isCSV, msg.csvPayload, msg.csvRows
 		m.exportMsg, m.exportErr = "", nil
 		m.uploadErr = nil
-		if msg.err == nil {
+		if msg.err == nil && !msg.isCSV {
 			rows := make([]table.Row, 0, len(msg.result.Records))
 			for _, r := range msg.result.Records {
 				rows = append(rows, table.Row{r.BSSID, r.SSID, r.AuthMode, strconv.Itoa(r.Channel), strconv.Itoa(r.RSSI)})
@@ -233,14 +284,28 @@ func (m wigleModel) handleKey(msg tea.KeyMsg) (wigleModel, tea.Cmd) {
 		if !m.havePreview {
 			return m, nil
 		}
+		if m.isCSV {
+			return m, wigleExportCSVCmd(m.csvPayload, m.csvRows, m.inputs[wigleFieldOutput].Value())
+		}
 		return m, wigleExportCmd(m.preview.Records, m.inputs[wigleFieldOutput].Value())
 	case "u":
-		if !m.havePreview || m.preview.Valid == 0 {
+		if !m.havePreview {
+			return m, nil
+		}
+		if !m.isCSV && m.preview.Valid == 0 {
 			return m, nil
 		}
 		filename := m.inputs[wigleFieldOutput].Value()
 		if filename == "" {
 			filename = "capture.wiglecsv"
+		}
+		// The same confirm-gate dialog authorizes an upload either way: the
+		// CLI's --confirm equivalent must hold regardless of which path
+		// produced the bytes about to leave the laptop for api.wigle.net.
+		if m.isCSV {
+			body := fmt.Sprintf("This uploads %d observation row(s) (already WiGLE CSV) to api.wigle.net under your WiGLE account.", m.csvRows)
+			c := newYesNoConfirm("Confirm WiGLE upload", body, true, wigleUploadCSVCmd(m.eng, m.csvPayload, filename))
+			return m, requestConfirm(c)
 		}
 		records := m.preview.Records
 		body := fmt.Sprintf("This uploads %d valid Wi-Fi record(s) to api.wigle.net under your WiGLE account.", m.preview.Valid)
@@ -288,6 +353,8 @@ func (m wigleModel) View() string {
 
 	if m.previewErr != nil {
 		out += "\n\n" + styleError.Render(m.previewErr.Error())
+	} else if m.havePreview && m.isCSV {
+		out += fmt.Sprintf("\n\n%s %d observation row(s), already WiGLE CSV", styleLabel.Render("preview:"), m.csvRows)
 	} else if m.havePreview {
 		out += fmt.Sprintf("\n\n%s %d valid, %d invalid", styleLabel.Render("preview:"), m.preview.Valid, m.preview.Invalid)
 		for _, issue := range m.preview.Issues {

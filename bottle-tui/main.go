@@ -462,17 +462,10 @@ func parseInput(args []string) (string, error) {
 }
 // csvPayload loads an input that is already WiGLE CSV. Returns ok=false for
 // the portable JSON interchange, which continues down the existing path.
+// Thin wrapper over wigle.LoadCSVPayload, the helper shared with the TUI's
+// WiGLE screen so both surfaces accept a .wiglecsv the same way.
 func csvPayload(input string) (payload []byte, rows int, ok bool, err error) {
-	if !wigle.IsCSVInput(input) {
-		return nil, 0, false, nil
-	}
-	file, err := os.Open(input)
-	if err != nil {
-		return nil, 0, true, err
-	}
-	defer file.Close()
-	payload, rows, err = wigle.ReadCSV(file)
-	return payload, rows, true, err
+	return wigle.LoadCSVPayload(input)
 }
 func loadPreview(path string) ([]wigle.Record, wigle.PreviewResult, error) {
 	file, err := os.Open(path)
