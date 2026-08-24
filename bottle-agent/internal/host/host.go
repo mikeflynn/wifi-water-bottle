@@ -245,9 +245,20 @@ func (h *Host) Stage(version string, payload []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create release dir: %w", err)
 	}
-	dest := filepath.Join(dir, "release.bin")
-	if err := os.WriteFile(dest, payload, 0o600); err != nil {
+	// Matches the layout pi-bootstrap-remote.sh installs: the binary lives at
+	// <releasesDir>/<version>/bottle-agent so /opt/bottle-agent/current can
+	// point straight at a release directory and /usr/local/bin/bottle-agent
+	// can symlink through it by a fixed name.
+	dest := filepath.Join(dir, "bottle-agent")
+	if err := os.WriteFile(dest, payload, 0o755); err != nil {
 		return fmt.Errorf("write staged release: %w", err)
+	}
+	// os.WriteFile applies perm & ^umask when creating the file, so an
+	// operator umask could leave the binary non-executable. Chmod explicitly
+	// so the mode is exact regardless of umask, matching the deploy script's
+	// `install -m 0755`.
+	if err := os.Chmod(dest, 0o755); err != nil {
+		return fmt.Errorf("make staged release executable: %w", err)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -256,6 +257,83 @@ func TestUpdatePreservesStateBeforeActivation(t *testing.T) {
 	for _, path := range []string{"/var/lib/bottle-agent", "/var/log/bottle-agent", "/etc/bottle-agent/config.yaml"} {
 		if !strings.Contains(joined, path) {
 			t.Errorf("backup paths = %q, missing %s", joined, path)
+		}
+	}
+}
+
+func TestApplyPushedStagesAndActivatesAfterDigestCheck(t *testing.T) {
+	host := newHost()
+	host.active = "v1"
+	marker := filepath.Join(t.TempDir(), "pending.json")
+	u := NewPushUpdater(host, NewMemoryJobs(), marker)
+	payload := []byte("new agent binary")
+
+	job, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-1", Version: "v2", SHA256: SHA256(payload), Payload: payload,
+	})
+	if err != nil {
+		t.Fatalf("ApplyPushed() error = %v", err)
+	}
+	if job.State != Running || job.Phase != "activating" {
+		t.Errorf("job = %#v, want running/activating (verification happens after restart)", job)
+	}
+	if len(host.staged) != 1 || host.staged[0] != "v2" {
+		t.Errorf("staged = %#v", host.staged)
+	}
+	if len(host.activated) != 1 || host.activated[0] != "v2" {
+		t.Errorf("activated = %#v", host.activated)
+	}
+	pending, ok, _ := LoadPending(marker)
+	if !ok || pending.Version != "v2" || pending.Previous != "v1" || pending.JobID != "update-1" {
+		t.Errorf("pending = %#v, ok = %v", pending, ok)
+	}
+}
+
+func TestApplyPushedRejectsADigestMismatchBeforeStaging(t *testing.T) {
+	host := newHost()
+	marker := filepath.Join(t.TempDir(), "pending.json")
+	u := NewPushUpdater(host, NewMemoryJobs(), marker)
+
+	_, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-2", Version: "v2", SHA256: strings.Repeat("0", 64), Payload: []byte("tampered"),
+	})
+	if !errors.Is(err, ErrDigestMismatch) {
+		t.Fatalf("ApplyPushed() error = %v, want ErrDigestMismatch", err)
+	}
+	if len(host.staged) != 0 {
+		t.Errorf("staged a payload that failed its digest: %#v", host.staged)
+	}
+	if _, ok, _ := LoadPending(marker); ok {
+		t.Error("wrote a pending marker for a rejected payload")
+	}
+}
+
+func TestApplyPushedBacksUpStateBeforeActivating(t *testing.T) {
+	host := newHost()
+	u := NewPushUpdater(host, NewMemoryJobs(), filepath.Join(t.TempDir(), "pending.json"))
+	payload := []byte("binary")
+
+	if _, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-3", Version: "v2", SHA256: SHA256(payload), Payload: payload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(host.backups) == 0 {
+		t.Error("no backup was taken before activation")
+	}
+}
+
+func TestApplyPushedRequiresACompleteRequest(t *testing.T) {
+	u := NewPushUpdater(newHost(), NewMemoryJobs(), filepath.Join(t.TempDir(), "pending.json"))
+
+	for _, req := range []PushedRelease{
+		{Version: "v2", SHA256: "x", Payload: []byte("b")},
+		{JobID: "u", SHA256: "x", Payload: []byte("b")},
+		{JobID: "u", Version: "v2", Payload: []byte("b")},
+	} {
+		if _, err := u.ApplyPushed(context.Background(), req); err == nil {
+			t.Errorf("ApplyPushed(%#v) error = nil, want a validation error", req)
 		}
 	}
 }

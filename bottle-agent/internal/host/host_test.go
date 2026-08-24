@@ -175,6 +175,14 @@ func TestStageActivateActiveReleaseRoundTrip(t *testing.T) {
 	if err := h.Stage("v2", []byte("release-bytes")); err != nil {
 		t.Fatalf("Stage() error = %v", err)
 	}
+	staged := filepath.Join(releasesDir, "v2", "bottle-agent")
+	info, err := os.Stat(staged)
+	if err != nil {
+		t.Fatalf("staged binary missing at %s: %v", staged, err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("staged binary mode = %v, want 0755", info.Mode().Perm())
+	}
 	if err := h.Activate("v2"); err != nil {
 		t.Fatalf("Activate() error = %v", err)
 	}

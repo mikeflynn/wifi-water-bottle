@@ -212,10 +212,24 @@ type Updater struct {
 	host   Host
 	jobs   Jobs
 	verify ManifestVerifier
+	// markerPath is only used by the pushed-release path (ApplyPushed): it is
+	// where the Pending trial marker is written before activation, for the
+	// Verifier to pick up at the next start. The manifest path leaves it
+	// empty and runs its own health check inline instead.
+	markerPath string
 }
 
 func NewUpdater(host Host, jobs Jobs, verify ManifestVerifier) *Updater {
 	return &Updater{host: host, jobs: jobs, verify: verify}
+}
+
+// NewPushUpdater builds an Updater for the pushed-release path: a paired
+// laptop hands over a binary directly (over the already-authenticated
+// connection), rather than a signed manifest pointing at a URL. markerPath is
+// where ApplyPushed records the trial Pending marker that Verifier reads at
+// the next start.
+func NewPushUpdater(host Host, jobs Jobs, markerPath string) *Updater {
+	return &Updater{host: host, jobs: jobs, markerPath: markerPath}
 }
 
 func (u *Updater) Run(ctx context.Context, req UpdateRequest) (Job, error) {
@@ -240,16 +254,10 @@ func (u *Updater) Run(ctx context.Context, req UpdateRequest) (Job, error) {
 	if SHA256(payload) != req.Manifest.SHA256 {
 		return u.fail(job, "verify_digest", ErrDigestMismatch)
 	}
-	preserved := []string{"/var/lib/bottle-agent", "/var/lib/bottle-agent/exports", "/var/log/bottle-agent", "/etc/bottle-agent/config.yaml"}
-	if err := u.host.Backup(preserved); err != nil {
-		return u.fail(job, "backup", err)
-	}
 	previous := u.host.ActiveRelease()
-	if err := u.host.Stage(req.Manifest.Version, payload); err != nil {
-		return u.fail(job, "stage", err)
-	}
-	if err := u.host.Activate(req.Manifest.Version); err != nil {
-		return u.fail(job, "activate", err)
+	job, err = u.applyRelease(job, req.Manifest.Version, payload, nil)
+	if err != nil {
+		return job, err
 	}
 	if err := u.host.HealthCheck(); err != nil {
 		if rollbackErr := u.host.Rollback(previous); rollbackErr != nil {
@@ -268,4 +276,89 @@ func (u *Updater) fail(job Job, phase string, err error) (Job, error) {
 	u.jobs.Put(job)
 	return job, err
 }
+
+// applyRelease is the host-effecting middle shared by the manifest path
+// (Run) and the pushed-release path (ApplyPushed): back up preserved state,
+// stage the payload, then activate. It reports job state through u.fail on
+// error, so callers only need to propagate a non-nil error.
+//
+// The two paths diverge on either side of this: Run gets there via a signed
+// manifest and fetch, and follows activation with an inline health check and
+// rollback, because it isn't the one being restarted by its own activation.
+// ApplyPushed gets there via a digest-checked payload handed over directly,
+// and needs to record something (the Pending trial marker) after staging but
+// strictly before activation — activation restarts this very process, so
+// nothing after the Activate call is guaranteed to run. beforeActivate is the
+// hook for that: nil for the manifest path, and the marker write for the
+// pushed path.
+func (u *Updater) applyRelease(job Job, version string, payload []byte, beforeActivate func(*Job) error) (Job, error) {
+	preserved := []string{"/var/lib/bottle-agent", "/var/lib/bottle-agent/exports", "/var/log/bottle-agent", "/etc/bottle-agent/config.yaml"}
+	if err := u.host.Backup(preserved); err != nil {
+		return u.fail(job, "backup", err)
+	}
+	if err := u.host.Stage(version, payload); err != nil {
+		return u.fail(job, "stage", err)
+	}
+	if beforeActivate != nil {
+		if err := beforeActivate(&job); err != nil {
+			return u.fail(job, "stage", err)
+		}
+	}
+	if err := u.host.Activate(version); err != nil {
+		return u.fail(job, "activate", err)
+	}
+	return job, nil
+}
+
+// PushedRelease is a binary handed over by a paired laptop. The mTLS pairing
+// is the trust root here; the digest guards the transfer, not the source.
+type PushedRelease struct {
+	JobID   string
+	Version string
+	SHA256  string
+	Payload []byte
+}
+
+// ApplyPushed verifies, stages, marks and activates. It deliberately returns
+// while the job is still running: activating restarts this process, so the
+// outcome is decided by Verifier.VerifyPending at the next start and reported
+// through Status.
+func (u *Updater) ApplyPushed(ctx context.Context, r PushedRelease) (Job, error) {
+	if r.JobID == "" || r.Version == "" || r.SHA256 == "" || len(r.Payload) == 0 {
+		return Job{}, errors.New("pushed release requires job id, version, digest, and payload")
+	}
+	if prior, ok := u.jobs.Get(r.JobID); ok && prior.State == Succeeded {
+		return prior, nil
+	}
+	job := Job{ID: r.JobID, Kind: "update", State: Running, Phase: "verify_digest", Completed: map[string]bool{}}
+	u.jobs.Put(job)
+
+	if SHA256(r.Payload) != r.SHA256 {
+		return u.fail(job, "verify_digest", ErrDigestMismatch)
+	}
+
+	previous := u.host.ActiveRelease()
+	job, err := u.applyRelease(job, r.Version, r.Payload, func(j *Job) error {
+		// The marker must exist before the symlink flips: if power is lost
+		// between the two, the next start finds a marker for a release that
+		// is not current, verifies it, and reconciles.
+		if err := WritePending(u.markerPath, Pending{Version: r.Version, Previous: previous, JobID: r.JobID, ActivatedAt: time.Now().UTC()}); err != nil {
+			return err
+		}
+		j.State, j.Phase, j.Message = Running, "activating", "release staged; restarting to verify"
+		u.jobs.Put(*j)
+		return nil
+	})
+	if err != nil {
+		if job.Phase == "activate" {
+			// The marker was written (beforeActivate ran) but Activate itself
+			// failed, so this process is still alive to clean up: nothing is
+			// on trial, there's nothing for the next start to verify.
+			_ = ClearPending(u.markerPath)
+		}
+		return job, err
+	}
+	return job, nil
+}
+
 func SHA256(payload []byte) string { sum := sha256.Sum256(payload); return hex.EncodeToString(sum[:]) }
