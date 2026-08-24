@@ -284,6 +284,9 @@ func runControl(args []string, out, errOut io.Writer) error {
 			if err != nil {
 				return err
 			}
+			// On the success path the temp file has already been os.Rename'd
+			// to final below, so this fires as a harmless ENOENT; it only
+			// actually removes anything when an error path returns first.
 			defer os.Remove(temp.Name())
 			header, err := client.FetchCapture(context.Background(), *name, temp)
 			if err != nil {
@@ -460,6 +463,7 @@ func parseInput(args []string) (string, error) {
 	}
 	return *input, nil
 }
+
 // csvPayload loads an input that is already WiGLE CSV. Returns ok=false for
 // the portable JSON interchange, which continues down the existing path.
 // Thin wrapper over wigle.LoadCSVPayload, the helper shared with the TUI's
