@@ -31,6 +31,7 @@ func (fakeHost) Backup([]string) error                         { return nil }
 func (fakeHost) HealthCheck() error                            { return nil }
 func (fakeHost) Fetch(context.Context, string) ([]byte, error) { return nil, nil }
 func (fakeHost) Stage(string, []byte) error                    { return nil }
+func (fakeHost) VerifyStaged(string) error                     { return nil }
 func (fakeHost) ActiveRelease() string                         { return "" }
 func (fakeHost) Activate(string) error                         { return nil }
 func (fakeHost) Rollback(string) error                         { return nil }

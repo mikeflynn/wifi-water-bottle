@@ -37,6 +37,13 @@ type Job struct {
 	ChangedPaths []string
 	Completed    map[string]bool
 	UpdatedAt    time.Time
+	// Digest is the SHA-256 of the payload this update job applied (or is
+	// applying). It is what genuine idempotency is keyed on for pushed
+	// releases: JobID alone is derived from the version string, and `git
+	// describe --tags --always --dirty` is identical across rebuilds of a
+	// dirty tree, so a same-version re-push is a normal development-loop
+	// event, not proof the bytes are unchanged.
+	Digest string
 }
 
 type Jobs interface {
@@ -85,6 +92,12 @@ type Host interface {
 	HealthCheck() error
 	Fetch(context.Context, string) ([]byte, error)
 	Stage(string, []byte) error
+	// VerifyStaged smoke-runs a staged release before it is ever activated.
+	// It must be called, and must succeed, before applyRelease writes any
+	// pending marker or calls Activate: boot verification (Verifier) only
+	// runs inside the NEW agent process, so a binary that can't even exec
+	// would otherwise leave the Pi with no verifier and no rollback path.
+	VerifyStaged(version string) error
 	ActiveRelease() string
 	Activate(string) error
 	Rollback(string) error
@@ -299,6 +312,14 @@ func (u *Updater) applyRelease(job Job, version string, payload []byte, beforeAc
 	if err := u.host.Stage(version, payload); err != nil {
 		return u.fail(job, "stage", err)
 	}
+	// Smoke-run the staged binary before anything commits to it: this is the
+	// only gate standing between a corrupt or wrong-architecture push and a
+	// bricked Pi, since boot verification only runs inside the process that
+	// would replace this one. It must run before beforeActivate (which, on
+	// the pushed path, writes the pending marker) and before Activate.
+	if err := u.host.VerifyStaged(version); err != nil {
+		return u.fail(job, "smoke_test", fmt.Errorf("staged release rejected before activation: %w", err))
+	}
 	if beforeActivate != nil {
 		if err := beforeActivate(&job); err != nil {
 			return u.fail(job, "stage", err)
@@ -327,10 +348,18 @@ func (u *Updater) ApplyPushed(ctx context.Context, r PushedRelease) (Job, error)
 	if r.JobID == "" || r.Version == "" || r.SHA256 == "" || len(r.Payload) == 0 {
 		return Job{}, errors.New("pushed release requires job id, version, digest, and payload")
 	}
-	if prior, ok := u.jobs.Get(r.JobID); ok && prior.State == Succeeded {
+	// A prior Succeeded job with the SAME digest is a true retry: the exact
+	// bytes already applied, so redoing the work would be pointless (and, on
+	// the pushed path, would restart the agent for nothing). A prior
+	// Succeeded job with a DIFFERENT digest is not a retry at all — it's a
+	// fresh push that happens to share a version string, which `git describe
+	// --tags --always --dirty` produces for every rebuild of a dirty tree.
+	// Falling through in that case is what makes re-pushing after further
+	// edits actually take effect instead of silently reporting stale success.
+	if prior, ok := u.jobs.Get(r.JobID); ok && prior.State == Succeeded && prior.Digest == r.SHA256 {
 		return prior, nil
 	}
-	job := Job{ID: r.JobID, Kind: "update", State: Running, Phase: "verify_digest", Completed: map[string]bool{}}
+	job := Job{ID: r.JobID, Kind: "update", State: Running, Phase: "verify_digest", Digest: r.SHA256, Completed: map[string]bool{}}
 	u.jobs.Put(job)
 
 	if SHA256(r.Payload) != r.SHA256 {

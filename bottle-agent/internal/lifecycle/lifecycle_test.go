@@ -28,6 +28,8 @@ type fakeHost struct {
 	rolledBack   int
 	rollbackHook func()
 	rollbackErr  error
+	smokeTested  []string
+	smokeErr     error
 }
 
 func (h *fakeHost) Architecture() string              { return h.arch }
@@ -61,6 +63,10 @@ func (h *fakeHost) Activate(version string) error {
 	h.activated = append(h.activated, version)
 	h.active = version
 	return nil
+}
+func (h *fakeHost) VerifyStaged(version string) error {
+	h.smokeTested = append(h.smokeTested, version)
+	return h.smokeErr
 }
 func (h *fakeHost) Rollback(version string) error {
 	if h.rollbackHook != nil {
@@ -325,6 +331,129 @@ func TestApplyPushedBacksUpStateBeforeActivating(t *testing.T) {
 
 	if len(host.backups) == 0 {
 		t.Error("no backup was taken before activation")
+	}
+}
+
+// TestApplyPushedRejectsAnUnbootableStagedBinary pins the fix for a pushed
+// binary that cannot exec: it must be rejected by a smoke-run BEFORE the
+// pending marker is written and BEFORE Activate is called, leaving the
+// active release untouched. Boot verification only runs inside the new
+// agent process; if the binary can't even start, there is no verifier and
+// no rollback, so this has to be caught before activation, not after.
+func TestApplyPushedRejectsAnUnbootableStagedBinary(t *testing.T) {
+	host := newHost()
+	host.active = "v1"
+	host.smokeErr = errors.New("exec format error")
+	marker := filepath.Join(t.TempDir(), "pending.json")
+	u := NewPushUpdater(host, NewMemoryJobs(), marker)
+	payload := []byte("garbage binary")
+
+	job, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-1", Version: "v2", SHA256: SHA256(payload), Payload: payload,
+	})
+	if err == nil {
+		t.Fatal("ApplyPushed() error = nil, want the smoke check to fail")
+	}
+	if job.State != Failed || job.Phase != "smoke_test" {
+		t.Errorf("job = %#v, want Failed at smoke_test", job)
+	}
+	if len(host.smokeTested) != 1 || host.smokeTested[0] != "v2" {
+		t.Errorf("smoke-tested = %#v, want [v2]", host.smokeTested)
+	}
+	if len(host.activated) != 0 {
+		t.Errorf("activated = %#v, want Activate never called for an unbootable binary", host.activated)
+	}
+	if host.active != "v1" {
+		t.Errorf("active = %q, want the previous release left untouched", host.active)
+	}
+	if _, ok, _ := LoadPending(marker); ok {
+		t.Error("a pending marker must not be written for a binary that fails its smoke check")
+	}
+}
+
+// TestApplyPushedRunsTheSmokeCheckBeforeWritingTheMarker pins the ordering:
+// even when the smoke check would succeed, it must run (and be seen to run)
+// strictly before the marker exists — the marker write and Activate are the
+// point of no return, and the smoke check is what's supposed to stand
+// before that point, not after it.
+func TestApplyPushedRunsTheSmokeCheckBeforeWritingTheMarker(t *testing.T) {
+	host := newHost()
+	host.active = "v1"
+	marker := filepath.Join(t.TempDir(), "pending.json")
+	u := NewPushUpdater(host, NewMemoryJobs(), marker)
+	payload := []byte("a fine binary")
+
+	if _, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-1", Version: "v2", SHA256: SHA256(payload), Payload: payload,
+	}); err != nil {
+		t.Fatalf("ApplyPushed() error = %v", err)
+	}
+	if len(host.smokeTested) != 1 || host.smokeTested[0] != "v2" {
+		t.Errorf("smoke-tested = %#v, want [v2]", host.smokeTested)
+	}
+	if len(host.activated) != 1 || host.activated[0] != "v2" {
+		t.Errorf("activated = %#v, want [v2] once the smoke check passes", host.activated)
+	}
+}
+
+// TestApplyPushedIsANoOpForATrueRetrySameVersionSameDigest pins genuine
+// idempotency: the same job ID with the exact same bytes already applied
+// must return the prior job untouched, not redo the work.
+func TestApplyPushedIsANoOpForATrueRetrySameVersionSameDigest(t *testing.T) {
+	host := newHost()
+	jobs := NewMemoryJobs()
+	payload := []byte("payload")
+	digest := SHA256(payload)
+	jobs.Put(Job{ID: "update-v2", Kind: "update", State: Succeeded, Digest: digest, Completed: map[string]bool{}})
+	u := NewPushUpdater(host, jobs, filepath.Join(t.TempDir(), "pending.json"))
+
+	job, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-v2", Version: "v2", SHA256: digest, Payload: payload,
+	})
+	if err != nil {
+		t.Fatalf("ApplyPushed() error = %v", err)
+	}
+	if job.State != Succeeded {
+		t.Errorf("job = %#v, want the prior succeeded job returned untouched", job)
+	}
+	if len(host.staged) != 0 {
+		t.Errorf("staged = %#v, want no re-staging for a true retry", host.staged)
+	}
+}
+
+// TestApplyPushedReappliesWhenTheSameVersionCarriesADifferentDigest pins the
+// fix for a same-version re-push silently no-oping: `git describe --tags
+// --always --dirty` is identical across rebuilds of a dirty tree (the normal
+// development loop), so JobID alone can't distinguish "already applied this"
+// from "applied something else with the same version string". The digest
+// must be what decides idempotency, not just the version.
+func TestApplyPushedReappliesWhenTheSameVersionCarriesADifferentDigest(t *testing.T) {
+	host := newHost()
+	host.active = "v1"
+	jobs := NewMemoryJobs()
+	oldPayload := []byte("old payload")
+	jobs.Put(Job{ID: "update-v2", Kind: "update", State: Succeeded, Digest: SHA256(oldPayload), Completed: map[string]bool{}})
+	marker := filepath.Join(t.TempDir(), "pending.json")
+	u := NewPushUpdater(host, jobs, marker)
+	newPayload := []byte("new payload, same version string")
+
+	job, err := u.ApplyPushed(context.Background(), PushedRelease{
+		JobID: "update-v2", Version: "v2", SHA256: SHA256(newPayload), Payload: newPayload,
+	})
+	if err != nil {
+		t.Fatalf("ApplyPushed() error = %v", err)
+	}
+	if job.State != Running {
+		t.Errorf("job = %#v, want it re-applied (Running/activating), not returned as the stale succeeded job", job)
+	}
+	if len(host.staged) != 1 || host.staged[0] != "v2" {
+		t.Errorf("staged = %#v, want the re-pushed payload actually staged", host.staged)
+	}
+	if len(host.activated) != 1 {
+		t.Errorf("activated = %#v, want it activated again", host.activated)
+	}
+	if _, ok, _ := LoadPending(marker); !ok {
+		t.Error("expected a fresh pending marker for the re-applied release")
 	}
 }
 

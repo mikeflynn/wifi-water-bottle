@@ -63,6 +63,9 @@ func (p paths) jobsPath() string     { return filepath.Join(p.stateDir, "jobs.js
 func (p paths) pendingReleasePath() string {
 	return filepath.Join(p.stateDir, "pending-release.json")
 }
+func (p paths) updateOutcomePath() string {
+	return filepath.Join(p.stateDir, "last-update.json")
+}
 
 func envOr(key, fallback string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
@@ -74,17 +77,34 @@ func envOr(key, fallback string) string {
 func main() {
 	args := os.Args[1:]
 	var err error
-	if len(args) > 0 && args[0] == "setup" {
+	switch {
+	case len(args) > 0 && args[0] == "setup":
 		err = runSetupCommand(args[1:], os.Stdout)
-	} else if len(args) > 0 && args[0] == "configure" {
+	case len(args) > 0 && args[0] == "configure":
 		err = runConfigureCommand(args[1:], os.Stdout)
-	} else {
+	case len(args) > 0 && args[0] == "version":
+		err = runVersionCommand(args[1:], os.Stdout)
+	default:
 		err = runServiceCommand(args)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
+}
+
+// runVersionCommand prints the build's embedded version and exits 0. It
+// deliberately does NOT require root: host.Host.VerifyStaged execs a
+// just-pushed, not-yet-activated release binary with exactly this
+// subcommand before that release is ever trusted with the pending marker or
+// the "current" symlink, and that smoke-run has no reason to need
+// privileges a plain version print doesn't.
+func runVersionCommand(args []string, out io.Writer) error {
+	if len(args) != 0 {
+		return errors.New("usage: bottle-agent version")
+	}
+	fmt.Fprintln(out, version)
+	return nil
 }
 
 func requireRoot() error {
@@ -167,9 +187,11 @@ func startService(p paths) (*controlplane.Server, error) {
 	})
 	handler.SetCaptureStore(captures.Store{Dir: siteconfig.DefaultConfig(nil).LogDir})
 	// Read on each Status call, so an activation that lands on disk (and the
-	// restart it triggers) surfaces without a further restart of its own.
+	// restart it triggers) surfaces without a further restart of its own,
+	// and so a boot-time verification outcome (including a rollback) is
+	// visible as soon as the Verifier below has written it.
 	handler.SetReleaseInfo(func() (string, string, *controlplane.UpdateOutcome) {
-		return version, h.ActiveRelease(), nil
+		return readReleaseInfo(version, h, p.updateOutcomePath())
 	})
 
 	// The control plane binds and starts serving (in its own goroutine)
@@ -198,12 +220,32 @@ func startService(p paths) (*controlplane.Server, error) {
 	// a reason to refuse to start the service. Run synchronously (not in a
 	// goroutine) so the startup log order still tells the operator what
 	// happened, in order, before runService's own "listening at" message.
-	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 60*time.Second)
+	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 60*time.Second, p.updateOutcomePath())
 	if pending, err := verifier.VerifyPending(); err != nil {
 		fmt.Fprintf(os.Stderr, "pending release %s: %v\n", pending.Version, err)
 	}
 
 	return server, nil
+}
+
+// readReleaseInfo is what SetReleaseInfo's closure reduces to: the running
+// build's version, the currently active release, and the last update
+// verdict Verifier.record persisted to outcomePath, if any. Split out as its
+// own function (rather than an inline closure) so it's directly testable
+// without a bound listener — on a real Pi, the verifier's rollback path
+// SIGTERMs the very process running it, so this file is the only way a
+// laptop ever learns an update rolled back at all.
+func readReleaseInfo(version string, h *host.Host, outcomePath string) (string, string, *controlplane.UpdateOutcome) {
+	active := h.ActiveRelease()
+	outcome, ok, err := lifecycle.LoadOutcome(outcomePath)
+	if err != nil || !ok {
+		return version, active, nil
+	}
+	return version, active, &controlplane.UpdateOutcome{
+		Version: outcome.Version,
+		State:   outcome.State,
+		Message: outcome.Message,
+	}
 }
 
 func runSetupCommand(args []string, out io.Writer) error {

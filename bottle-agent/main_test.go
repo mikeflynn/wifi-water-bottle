@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/siteconfig"
@@ -197,6 +200,129 @@ func TestStartServiceOnlyRunsTheVerifierAfterAttemptingTheBind(t *testing.T) {
 	if _, ok := jobs.Get("update-v2"); ok {
 		t.Fatal("expected no job to have been recorded for update-v2: the verifier must not run before a failed bind")
 	}
+}
+
+// TestRunVersionCommandPrintsVersionWithoutRoot pins that `bottle-agent
+// version` never calls requireRoot: host.Host.VerifyStaged execs a just-
+// staged, not-yet-trusted release binary with this exact subcommand before
+// writing any pending marker or flipping the symlink, so it must succeed for
+// whatever user is running the update flow, not just root.
+func TestRunVersionCommandPrintsVersionWithoutRoot(t *testing.T) {
+	var out bytes.Buffer
+	if err := runVersionCommand(nil, &out); err != nil {
+		t.Fatalf("runVersionCommand() error = %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != version {
+		t.Fatalf("runVersionCommand() printed %q, want %q", got, version)
+	}
+}
+
+func TestRunVersionCommandRejectsExtraArgs(t *testing.T) {
+	if err := runVersionCommand([]string{"unexpected"}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected an error for unexpected arguments")
+	}
+}
+
+// TestReadReleaseInfoOmitsLastUpdateWithoutARecordedOutcome pins that a
+// fresh Pi (or one where no update has ever concluded) reports no
+// LastUpdate, rather than a zero-value UpdateOutcome that would read as a
+// real (if empty) verdict.
+func TestReadReleaseInfoOmitsLastUpdateWithoutARecordedOutcome(t *testing.T) {
+	p := testPaths(t)
+	h := host.New(host.WithReleasesDir(filepath.Join(p.stateDir, "releases")), host.WithCurrentLink(filepath.Join(p.stateDir, "current")))
+
+	gotVersion, gotActive, gotLast := readReleaseInfo("v1", h, p.updateOutcomePath())
+
+	if gotVersion != "v1" {
+		t.Errorf("version = %q, want v1", gotVersion)
+	}
+	if gotActive != "" {
+		t.Errorf("active = %q, want empty (no release ever activated)", gotActive)
+	}
+	if gotLast != nil {
+		t.Errorf("last update = %#v, want nil", gotLast)
+	}
+}
+
+// TestReadReleaseInfoSurfacesARollbackRecordedByTheVerifier is the
+// end-to-end-ish test for the dead-half-of-the-feature fix: it drives a real
+// lifecycle.Verifier against a real host.Host through an unhealthy pending
+// release exactly as a boot-time rollback would, then confirms
+// readReleaseInfo — the exact function main.go wires into
+// handler.SetReleaseInfo — surfaces that rollback's UPDATE_ROLLED_BACK
+// message. Before the fix, nothing in production ever wrote an outcome
+// anywhere the laptop could read, so a real rollback was reported as
+// LastUpdate == nil and the laptop just timed out waiting for the agent "to
+// come back".
+func TestReadReleaseInfoSurfacesARollbackRecordedByTheVerifier(t *testing.T) {
+	p := testPaths(t)
+	releasesDir := filepath.Join(p.stateDir, "releases")
+	currentLink := filepath.Join(p.stateDir, "current")
+	if err := os.MkdirAll(filepath.Join(releasesDir, "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(releasesDir, "v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// "current" already points at v2: this simulates the state right after
+	// ApplyPushed activated it and restarted into the agent that is about to
+	// verify it.
+	if err := os.Symlink(filepath.Join(releasesDir, "v2"), currentLink); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &failingHealthCheckRunner{}
+	h := host.New(
+		host.WithCommandRunner(runner),
+		host.WithReleasesDir(releasesDir),
+		host.WithCurrentLink(currentLink),
+		host.WithKismetAddr("127.0.0.1:0"), // nothing listens here; HealthCheck fails regardless
+	)
+
+	if err := os.MkdirAll(p.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pending := lifecycle.Pending{Version: "v2", Previous: "v1", JobID: "update-v2"}
+	if err := lifecycle.WritePending(p.pendingReleasePath(), pending); err != nil {
+		t.Fatal(err)
+	}
+
+	jobs, err := lifecycle.NewFileJobs(p.jobsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 10*time.Millisecond, p.updateOutcomePath())
+	if _, err := verifier.VerifyPending(); !errors.Is(err, lifecycle.ErrUpdateRolledBack) {
+		t.Fatalf("VerifyPending() error = %v, want ErrUpdateRolledBack", err)
+	}
+
+	_, gotActive, gotLast := readReleaseInfo("v2", h, p.updateOutcomePath())
+
+	if gotActive != "v1" {
+		t.Errorf("active release = %q, want v1 (rolled back)", gotActive)
+	}
+	if gotLast == nil {
+		t.Fatal("last update = nil, want the rollback outcome surfaced")
+	}
+	if gotLast.Version != "v2" {
+		t.Errorf("last update version = %q, want v2", gotLast.Version)
+	}
+	if !strings.Contains(gotLast.Message, "UPDATE_ROLLED_BACK") {
+		t.Errorf("last update message = %q, want it to contain UPDATE_ROLLED_BACK", gotLast.Message)
+	}
+}
+
+// failingHealthCheckRunner fails `systemctl is-active ...` (what
+// host.Host.HealthCheck runs first) and succeeds at everything else,
+// including the `systemctl restart bottle-agent` that Activate/Rollback run
+// — exactly the shape of a release that boots but never reports healthy.
+type failingHealthCheckRunner struct{}
+
+func (failingHealthCheckRunner) Run(_ context.Context, command string) ([]byte, error) {
+	if strings.HasPrefix(command, "systemctl is-active") {
+		return []byte("inactive"), errors.New("inactive")
+	}
+	return nil, nil
 }
 
 func TestRunServiceCommandRejectsExtraArgs(t *testing.T) {
