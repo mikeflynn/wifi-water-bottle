@@ -16,7 +16,8 @@ func TestVerifyPendingClearsTheMarkerWhenHealthy(t *testing.T) {
 		t.Fatal(err)
 	}
 	jobs := NewMemoryJobs()
-	v := NewVerifier(host, jobs, path, time.Second)
+	outcomePath := filepath.Join(filepath.Dir(path), "outcome.json")
+	v := NewVerifier(host, jobs, path, time.Second, outcomePath)
 
 	if _, err := v.VerifyPending(); err != nil {
 		t.Fatalf("VerifyPending() error = %v", err)
@@ -32,6 +33,13 @@ func TestVerifyPendingClearsTheMarkerWhenHealthy(t *testing.T) {
 	if host.rolledBack != 0 {
 		t.Errorf("rolled back %d times on a healthy release", host.rolledBack)
 	}
+	outcome, ok, err := LoadOutcome(outcomePath)
+	if err != nil || !ok {
+		t.Fatalf("LoadOutcome() = %#v, %v, %v, want a persisted success outcome", outcome, ok, err)
+	}
+	if outcome.Version != "v2" || outcome.State != string(Succeeded) {
+		t.Errorf("outcome = %#v, want version v2, state succeeded", outcome)
+	}
 }
 
 func TestVerifyPendingRollsBackWhenUnhealthy(t *testing.T) {
@@ -43,7 +51,8 @@ func TestVerifyPendingRollsBackWhenUnhealthy(t *testing.T) {
 		t.Fatal(err)
 	}
 	jobs := NewMemoryJobs()
-	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	outcomePath := filepath.Join(filepath.Dir(path), "outcome.json")
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond, outcomePath)
 
 	if _, err := v.VerifyPending(); !errors.Is(err, ErrUpdateRolledBack) {
 		t.Fatalf("VerifyPending() error = %v, want ErrUpdateRolledBack", err)
@@ -59,6 +68,17 @@ func TestVerifyPendingRollsBackWhenUnhealthy(t *testing.T) {
 	if job.State != Failed || !strings.Contains(job.Message, "UPDATE_ROLLED_BACK") {
 		t.Errorf("job = %#v", job)
 	}
+	// This is the crux of the fix: a rollback's verdict must be readable
+	// from something other than the job store, because the laptop's
+	// conclusiveOutcome check requires a non-nil LastUpdate and previously
+	// had no way to ever see one for a real rollback.
+	outcome, ok, err := LoadOutcome(outcomePath)
+	if err != nil || !ok {
+		t.Fatalf("LoadOutcome() = %#v, %v, %v, want a persisted rollback outcome", outcome, ok, err)
+	}
+	if outcome.Version != "v2" || outcome.State != string(Failed) || !strings.Contains(outcome.Message, "UPDATE_ROLLED_BACK") {
+		t.Errorf("outcome = %#v, want version v2, state failed, UPDATE_ROLLED_BACK in message", outcome)
+	}
 }
 
 func TestVerifyPendingDoesNotRetryAnAbandonedAttempt(t *testing.T) {
@@ -71,7 +91,7 @@ func TestVerifyPendingDoesNotRetryAnAbandonedAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	jobs := NewMemoryJobs()
-	v := NewVerifier(host, jobs, path, time.Second)
+	v := NewVerifier(host, jobs, path, time.Second, filepath.Join(filepath.Dir(path), "outcome.json"))
 
 	if _, err := v.VerifyPending(); !errors.Is(err, ErrVerificationAbandoned) {
 		t.Fatalf("VerifyPending() error = %v, want ErrVerificationAbandoned", err)
@@ -93,7 +113,7 @@ func TestVerifyPendingRecordsTheAttemptBeforeChecking(t *testing.T) {
 	}
 	var seen int
 	host.healthHook = func() { p, _, _ := LoadPending(path); seen = p.Attempts }
-	v := NewVerifier(host, NewMemoryJobs(), path, time.Second)
+	v := NewVerifier(host, NewMemoryJobs(), path, time.Second, filepath.Join(filepath.Dir(path), "outcome.json"))
 
 	if _, err := v.VerifyPending(); err != nil {
 		t.Fatal(err)
@@ -105,7 +125,7 @@ func TestVerifyPendingRecordsTheAttemptBeforeChecking(t *testing.T) {
 
 func TestVerifyPendingIsANoOpWithoutAMarker(t *testing.T) {
 	host := newHost()
-	v := NewVerifier(host, NewMemoryJobs(), filepath.Join(t.TempDir(), "absent.json"), time.Second)
+	v := NewVerifier(host, NewMemoryJobs(), filepath.Join(t.TempDir(), "absent.json"), time.Second, filepath.Join(t.TempDir(), "outcome.json"))
 
 	if _, err := v.VerifyPending(); err != nil {
 		t.Errorf("VerifyPending() error = %v, want nil on a normal start", err)
@@ -125,7 +145,7 @@ func TestVerifyPendingDoesNotRollBackWithNoPreviousRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	jobs := NewMemoryJobs()
-	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond, filepath.Join(filepath.Dir(path), "outcome.json"))
 
 	_, err := v.VerifyPending()
 	if err == nil || errors.Is(err, ErrUpdateRolledBack) {
@@ -153,7 +173,7 @@ func TestVerifyPendingReportsRollbackFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	jobs := NewMemoryJobs()
-	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond, filepath.Join(filepath.Dir(path), "outcome.json"))
 
 	_, err := v.VerifyPending()
 	if err == nil || errors.Is(err, ErrUpdateRolledBack) {
@@ -189,7 +209,7 @@ func TestVerifyPendingRecordsAndClearsBeforeCallingRollback(t *testing.T) {
 		_, ok, _ := LoadPending(path)
 		sawMarkerPresent = ok
 	}
-	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond, filepath.Join(filepath.Dir(path), "outcome.json"))
 
 	if _, err := v.VerifyPending(); !errors.Is(err, ErrUpdateRolledBack) {
 		t.Fatalf("VerifyPending() error = %v, want ErrUpdateRolledBack", err)
@@ -219,7 +239,7 @@ func TestVerifyPendingStillRollsBackWhenClearingTheMarkerFails(t *testing.T) {
 	jobs := NewMemoryJobs()
 	var rollbackCalled bool
 	host.rollbackHook = func() { rollbackCalled = true }
-	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond, filepath.Join(filepath.Dir(path), "outcome.json"))
 	v.clear = func(string) error { return errors.New("remove pending.json: read-only file system") }
 
 	_, err := v.VerifyPending()
@@ -255,7 +275,7 @@ func TestVerifyPendingReportsBothFailuresWhenClearAndRollbackBothFail(t *testing
 		t.Fatal(err)
 	}
 	jobs := NewMemoryJobs()
-	v := NewVerifier(host, jobs, path, 10*time.Millisecond)
+	v := NewVerifier(host, jobs, path, 10*time.Millisecond, filepath.Join(filepath.Dir(path), "outcome.json"))
 	clearFailure := errors.New("remove pending.json: read-only file system")
 	v.clear = func(string) error { return clearFailure }
 
@@ -283,7 +303,7 @@ func TestVerifyPendingDoesNotDowngradeAnAlreadySucceededJob(t *testing.T) {
 	}
 	jobs := NewMemoryJobs()
 	jobs.Put(Job{ID: "update-1", Kind: "update", State: Succeeded, Completed: map[string]bool{}})
-	v := NewVerifier(host, jobs, path, time.Second)
+	v := NewVerifier(host, jobs, path, time.Second, filepath.Join(filepath.Dir(path), "outcome.json"))
 
 	if _, err := v.VerifyPending(); err != nil {
 		t.Fatalf("VerifyPending() error = %v, want nil when the job already succeeded", err)
@@ -306,6 +326,80 @@ func TestVerifyPendingDoesNotDowngradeAnAlreadySucceededJob(t *testing.T) {
 // passes trivially (it's the old release; it was fine before), so without a
 // mismatch check the operator would be told the pushed release verified
 // when it never even started running.
+// TestVerifyPendingPersistsOutcomeForEveryTerminalDecision covers the
+// remaining terminal paths record() can take beyond success and a clean
+// rollback: no-previous-release and abandoned. Each must leave a readable
+// Outcome behind, not just a job-store entry, since the job store is keyed
+// by a job ID the laptop cannot reliably reconstruct.
+func TestVerifyPendingPersistsOutcomeForEveryTerminalDecision(t *testing.T) {
+	t.Run("no previous release", func(t *testing.T) {
+		host := newHost()
+		host.active = "v2"
+		host.healthErr = errors.New("kismet is not active")
+		path := filepath.Join(t.TempDir(), "pending.json")
+		outcomePath := filepath.Join(filepath.Dir(path), "outcome.json")
+		if err := WritePending(path, Pending{Version: "v2", Previous: "", JobID: "update-1"}); err != nil {
+			t.Fatal(err)
+		}
+		v := NewVerifier(host, NewMemoryJobs(), path, 10*time.Millisecond, outcomePath)
+
+		if _, err := v.VerifyPending(); !errors.Is(err, ErrNoPreviousRelease) {
+			t.Fatalf("VerifyPending() error = %v, want ErrNoPreviousRelease", err)
+		}
+		outcome, ok, err := LoadOutcome(outcomePath)
+		if err != nil || !ok {
+			t.Fatalf("LoadOutcome() = %#v, %v, %v, want a persisted outcome", outcome, ok, err)
+		}
+		if outcome.State != string(Failed) || !strings.Contains(outcome.Message, "no previous release") {
+			t.Errorf("outcome = %#v, want failed, mentioning no previous release", outcome)
+		}
+	})
+
+	t.Run("abandoned attempt", func(t *testing.T) {
+		host := newHost()
+		host.active = "v2"
+		path := filepath.Join(t.TempDir(), "pending.json")
+		outcomePath := filepath.Join(filepath.Dir(path), "outcome.json")
+		if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1", Attempts: 1}); err != nil {
+			t.Fatal(err)
+		}
+		v := NewVerifier(host, NewMemoryJobs(), path, time.Second, outcomePath)
+
+		if _, err := v.VerifyPending(); !errors.Is(err, ErrVerificationAbandoned) {
+			t.Fatalf("VerifyPending() error = %v, want ErrVerificationAbandoned", err)
+		}
+		outcome, ok, err := LoadOutcome(outcomePath)
+		if err != nil || !ok {
+			t.Fatalf("LoadOutcome() = %#v, %v, %v, want a persisted outcome", outcome, ok, err)
+		}
+		if outcome.State != string(Failed) || !strings.Contains(outcome.Message, "abandoned") {
+			t.Errorf("outcome = %#v, want failed, mentioning abandoned", outcome)
+		}
+	})
+
+	t.Run("activation never happened", func(t *testing.T) {
+		host := newHost()
+		host.active = "v1"
+		path := filepath.Join(t.TempDir(), "pending.json")
+		outcomePath := filepath.Join(filepath.Dir(path), "outcome.json")
+		if err := WritePending(path, Pending{Version: "v2", Previous: "v1", JobID: "update-1"}); err != nil {
+			t.Fatal(err)
+		}
+		v := NewVerifier(host, NewMemoryJobs(), path, time.Second, outcomePath)
+
+		if _, err := v.VerifyPending(); !errors.Is(err, ErrActivationNeverHappened) {
+			t.Fatalf("VerifyPending() error = %v, want ErrActivationNeverHappened", err)
+		}
+		outcome, ok, err := LoadOutcome(outcomePath)
+		if err != nil || !ok {
+			t.Fatalf("LoadOutcome() = %#v, %v, %v, want a persisted outcome", outcome, ok, err)
+		}
+		if outcome.State != string(Failed) || !strings.Contains(outcome.Message, "UPDATE_NOT_ACTIVATED") {
+			t.Errorf("outcome = %#v, want failed, mentioning UPDATE_NOT_ACTIVATED", outcome)
+		}
+	})
+}
+
 func TestVerifyPendingDoesNotClaimSuccessWhenActivationNeverHappened(t *testing.T) {
 	host := newHost()
 	host.active = "v1" // current symlink never got flipped to v2
@@ -314,7 +408,7 @@ func TestVerifyPendingDoesNotClaimSuccessWhenActivationNeverHappened(t *testing.
 		t.Fatal(err)
 	}
 	jobs := NewMemoryJobs()
-	v := NewVerifier(host, jobs, path, time.Second)
+	v := NewVerifier(host, jobs, path, time.Second, filepath.Join(filepath.Dir(path), "outcome.json"))
 
 	_, err := v.VerifyPending()
 	if !errors.Is(err, ErrActivationNeverHappened) {

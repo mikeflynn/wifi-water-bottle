@@ -39,14 +39,20 @@ type Verifier struct {
 	markerPath string
 	window     time.Duration
 	interval   time.Duration
+	// outcomePath is where record persists the terminal verdict of each
+	// pending-release verification, so it's readable after the fact by
+	// something that isn't the job store (see Outcome's doc comment for
+	// why). Empty means "don't persist" — every existing caller that only
+	// cares about the job-store side effect keeps working unchanged.
+	outcomePath string
 	// clear defaults to ClearPending. It's a field (not a direct call) so
 	// tests can make it fail deterministically to pin the invariant that a
 	// failure here must never skip an already-decided Rollback.
 	clear func(string) error
 }
 
-func NewVerifier(host Host, jobs Jobs, markerPath string, window time.Duration) *Verifier {
-	return &Verifier{host: host, jobs: jobs, markerPath: markerPath, window: window, interval: time.Second, clear: ClearPending}
+func NewVerifier(host Host, jobs Jobs, markerPath string, window time.Duration, outcomePath string) *Verifier {
+	return &Verifier{host: host, jobs: jobs, markerPath: markerPath, window: window, interval: time.Second, outcomePath: outcomePath, clear: ClearPending}
 }
 
 func (v *Verifier) VerifyPending() (Pending, error) {
@@ -167,6 +173,16 @@ func (v *Verifier) healthy() error {
 }
 
 func (v *Verifier) record(pending Pending, state State, message string) {
+	// Persisted independently of the job store: the laptop has no reliable
+	// way to know which job ID to ask about (JobID is derived from a version
+	// string it may not have chosen this boot's marker's), but it always
+	// knows to just read the last outcome. Best-effort — a write failure
+	// here must not prevent the job-store record below, which is what
+	// downstream job-ID-based lookups (and the abandoned-attempt "already
+	// succeeded" check) depend on.
+	if v.outcomePath != "" {
+		_ = writeOutcome(v.outcomePath, Outcome{Version: pending.Version, State: string(state), Message: message})
+	}
 	if pending.JobID == "" {
 		return
 	}

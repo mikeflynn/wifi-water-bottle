@@ -39,13 +39,20 @@ func LoadPending(path string) (Pending, bool, error) {
 }
 
 func WritePending(path string, p Pending) error {
-	data, err := json.Marshal(p)
+	return atomicWriteJSON(path, p)
+}
+
+// atomicWriteJSON marshals v and writes it to path via a temp file plus
+// rename, fsyncing both the file and its parent directory. This is the
+// pattern both Pending and Outcome rely on: a power loss or kill mid-write
+// must leave the previous file (or none) intact, not truncated, and the
+// rename itself must survive a power cut, not just a process crash.
+func atomicWriteJSON(path string, v any) error {
+	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	// Write to a temp file, then rename atomically. This ensures that a power loss
-	// or kill mid-write leaves the previous marker (or none) intact, not truncated.
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".pending-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -69,9 +76,6 @@ func WritePending(path string, p Pending) error {
 	if err := os.Rename(name, path); err != nil {
 		return err
 	}
-	// The persist-before-check invariant that verification relies on only
-	// holds if the rename survives a power cut, not just a process crash.
-	// fsync the parent directory so the rename is durable, not just visible.
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
