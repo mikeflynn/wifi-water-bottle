@@ -253,7 +253,7 @@ Eight screens, switched with `1`–`8`, `]`/`[` (bracket keys work even while a 
 | Dashboard | Connection and agent status. |
 | Pairing | Import a profile into the OS credential store. |
 | Provision | Run the Pi-side provisioning job; shows durable phases. |
-| Update | Wired to the protocol; the agent side is a stub — see [Known gaps](#known-gaps). |
+| Update | Cross-compiles the agent, pushes it to the Pi, and waits for the boot-verified result. |
 | Survey | Start/stop Kismet, with the live redacted event viewport (`p` pauses/scroll-locks). |
 | Tunnel | Kismet loopback tunnel — `t` starts, `c` closes. Shows the Pi's Kismet web login beside the URL. |
 | WiGLE | Preview / export / upload; `c` opens credential entry. Takes a `.wiglecsv` or the JSON interchange. |
@@ -301,6 +301,24 @@ Transfers ride the same authenticated connection as everything else — no SSH, 
 
 The Pi resolves the filename you send against its own listing and refuses anything else: a name containing a path separator, an absolute path, `.`/`..`, an embedded NUL, a name not currently listed, or a symlink — the capture directory comes from the Pi's own configuration and can't be steered from the laptop. Captures are never deleted automatically; prune the Pi's log directory yourself when you want the space back.
 
+## Pushing an update
+
+There is no release feed and no channel to pick. `bottle-tui` builds the update itself, from whatever's checked out on your laptop, and pushes it straight to the Pi:
+
+```sh
+cd bottle-tui
+go run . control update --confirm
+```
+
+or press `b` on the Update screen to build, then `enter` to confirm and push (retyping the version, like provision). What happens:
+
+1. **Build.** The agent is cross-compiled for `linux/arm64` with the version stamped from `git describe --tags --always --dirty` — a dirty checkout ships as dirty, visibly, rather than silently.
+2. **Push.** The binary crosses the same authenticated mTLS connection as everything else, capped at 64 MiB. The Pi checks a SHA-256 sent alongside it for transfer integrity, stages the release under `/opt/bottle-agent/releases/<version>/`, and activates it: writes a pending-release marker, flips the `current` symlink, and restarts.
+3. **The connection drops. That's expected — it's the restart, not a failure.** `bottle-tui` polls `Status` until the agent reports back.
+4. **Boot verification.** The restart kills the very process that would otherwise health-check the new release, so the check runs at the *next* start instead: the agent reads the pending marker, health-checks itself, and either clears the marker and keeps the release, or reactivates the previous release and records `UPDATE_ROLLED_BACK`. Either way `bottle-tui` reports the outcome plainly, and a rollback exits non-zero.
+
+`/usr/local/bin/bottle-agent` keeps pointing into `current` through all of this, which matters beyond convenience: the provisioning lifecycle shells out to `bottle-agent configure` by name through `PATH`, so that symlink resolving correctly is what makes provisioning still work after an update.
+
 ## WiGLE export and upload
 
 `bottle-tui` takes either a fetched `.wiglecsv` (passed through byte-for-byte — Kismet already formatted it, and re-emitting it would only risk changing values) or a portable JSON array of Wi-Fi observations (`bssid`, `ssid`, `auth_mode`, `first_seen` as RFC3339, `channel`, `frequency_mhz`, `rssi`, `latitude`, `longitude`, `altitude_meters`, `accuracy_meters`). It validates records, lowercases BSSIDs, preserves supplied UTC timestamps and location metadata, and reports skipped malformed records before doing anything.
@@ -337,13 +355,13 @@ Upload refuses a capture with no observation rows, on either input path. If you 
 - **No client-supplied paths.** Capture fetch takes a bare filename, resolves it against the Pi's own listing, and opens it with `O_NOFOLLOW` inside the directory the Pi configured. Separators, absolute paths, `.`/`..`, NULs, unlisted names, and symlinks are all refused — the laptop cannot name a file outside the Kismet log directory.
 - **Keys live in the keychain.** The laptop's CA, client certificate, and private key are imported once and afterward loaded only from the OS credential store. The Pi holds no laptop private key. Nothing in the tunnel or WiGLE paths logs credentials.
 - **Destructive actions are confirmation-gated,** server-side as well as client-side, and provisioning backs up existing config before touching it.
+- **`agent_push` installs root-run code, and the trust root is the paired laptop, not a signature.** The SHA-256 sent alongside a pushed binary is transfer *integrity* only — it catches truncation and bit flips — not *authorization*: whoever supplies the bytes also computes the digest, so it proves nothing about who sent them. The thing standing between an attacker and code running as root on the Pi is the mTLS pairing check (only a laptop with a certificate this Pi already trusts can open the connection) plus the explicit confirmation the update flow requires. This is a deliberate choice, not an oversight — for a rig with no cloud service and no fleet, the paired laptop *is* the trust root, and requiring anything more (a signed manifest, a release feed) would need infrastructure this project doesn't have and isn't trying to have. `lifecycle.Updater` still carries the signed-manifest path (`ManifestVerifier`, `ReceiveBlob`'s digest check) for a possible future release feed; the push path deliberately doesn't use it, and is weaker for it, on purpose.
 
 ## Known gaps
 
 Honest list of what isn't done:
 
-- **Update is a stub.** `internal/agent.Handler.Update` returns `"update channel resolution is not implemented yet"`. `lifecycle.Updater` — digest verification, staged releases, atomic activation, health-check rollback — is written and tested, but there's no release-publishing/signing pipeline to resolve a (version, channel) pair into a signed manifest. The same gap is why `bootstrap-pi.sh` builds and pushes the binary from your laptop instead of being a `curl | bash` one-liner.
-- **Nothing here has run against real hardware yet.** Capture fetch and the whole wardriver configuration path are covered by tests that stand up real TLS 1.3 mTLS connections in-process, but no Pi, radio, or GPS has been in the loop. Run [docs/pi-provision-update-test.md](docs/pi-provision-update-test.md) before trusting any of it on a drive.
+- **Nothing here has run against real hardware yet.** Capture fetch, the wardriver configuration path, and the pushed-update flow are covered by tests that stand up real TLS 1.3 mTLS connections in-process, but no Pi, radio, or GPS has been in the loop. Run [docs/pi-provision-update-test.md](docs/pi-provision-update-test.md) before trusting any of it on a drive.
 - **Hardware behavior is not covered by tests.** `internal/host` is unit-tested for *which* commands it builds, not their real effect — there's no Pi, radio, GPS, or systemd in CI, and the bootstrap shell scripts aren't unit-tested at all. Don't claim a hardware acceptance result until [docs/pi-provision-update-test.md](docs/pi-provision-update-test.md) has been run against a real, freshly set-up Pi.
 
 ## Development

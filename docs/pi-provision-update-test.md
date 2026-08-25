@@ -8,7 +8,7 @@ This procedure exercises the Pi-side lifecycle workflow after the mTLS control-p
 - `eth0` is configured as a static `10.77.0.1/30`; the laptop takes `10.77.0.2/30` by DHCP from the Pi's dnsmasq. Neither side takes a default route from this link.
 - At least 2 GiB free storage; one supported radio and visible GPS hardware.
 - `bottle-agent` runs as root, owns `/var/lib/bottle-agent` and `/var/log/bottle-agent`, and its typed control-plane listener is limited to `10.77.0.1:7443` with TLS 1.3 mTLS (not gRPC and not a remote shell).
-- Signed update manifests are verified with the release trust root before calling the lifecycle updater. Do not bypass verification for a local test artifact. (Currently `internal/agent.Handler.Update` is a stub pending a release-publishing/signing pipeline — this precondition applies once that lands.)
+- Updates are pushed from the laptop, not fetched from a release feed: `bottle-tui` cross-compiles `bottle-agent` for the Pi and ships it over `agent_push` on the same authenticated mTLS connection as everything else, capped at 64 MiB. The SHA-256 sent with it is transfer integrity, not authorization — the mTLS pairing check and explicit confirmation are what actually gate root-run code landing on the Pi. See the README's Security model section.
 
 ## Fresh Pi
 
@@ -24,6 +24,8 @@ This procedure exercises the Pi-side lifecycle workflow after the mTLS control-p
 6. Re-run the same request ID after a deliberate laptop reconnect. It must return the original successful job and execute no installation steps a second time.
 7. Fetch a capture. After a survey has produced at least one `.wiglecsv`, run `control captures list` and confirm the file appears with a plausible size and modified date. Fetch it, then `diff` the downloaded copy against the file on the Pi — they must be byte-identical, and the command must report the verified digest. Confirm no `.partial-*` file is left behind in the destination directory. Then attempt `control captures fetch --name ../../etc/passwd` and confirm the Pi refuses it without disclosing a server-side path in the error.
 8. Upload path: run `wigle preview` against the fetched `.wiglecsv` and confirm the row count matches the file. Confirm `wigle upload` without `--confirm` refuses. (Only complete the upload itself if you actually intend to disclose that drive to WiGLE.)
+9. Push an update. On the Update screen (or `control update --confirm`), build and push. Confirm the connection drops during activation and `bottle-tui` reconnects on its own; confirm `Status` (or the screen's outcome line) reports the new version and no `UPDATE_ROLLED_BACK`. Verify `/usr/local/bin/bottle-agent` still resolves (`readlink -f /usr/local/bin/bottle-agent` should land under the new release's directory) and that `control provision` with the same or a fresh request ID still succeeds — that symlink is what makes `bottle-agent configure` findable on `PATH` during provisioning, so a broken link would surface there first.
+10. Push a broken update. Truncate a built binary (e.g. `head -c 1000 bottle-agent > broken-agent`) and push it by whatever means is easiest for a deliberately bad artifact (a small local harness against `agent_push`, or a modified build step that swaps in the truncated file before the push). Confirm the Pi comes back on the **previous** release, not the broken one: `Status.ActiveRelease` matches the prior version, `LastUpdate.State` is `UPDATE_ROLLED_BACK`, and the CLI/TUI reports it and exits non-zero. Confirm state, logs, exports, and configuration are all still present and unchanged — `/var/lib/bottle-agent`, `/var/log/bottle-agent`, fetched captures, and `/etc/kismet/kismet_site.conf`. Re-verify `/usr/local/bin/bottle-agent` still resolves correctly and that provisioning still works after the rollback.
 
 ## Already-configured Pi and retry safety
 
@@ -31,8 +33,8 @@ This procedure exercises the Pi-side lifecycle workflow after the mTLS control-p
 2. Select `Provision` without confirmation. The job must enter `needs_input`, list `/etc/kismet/kismet.conf`, and perform no command.
 3. Confirm. Verify a timestamped backup was created before any configuration work and the user configuration was not silently replaced.
 4. Interrupt a provision at a checkpoint (for example, disconnect Ethernet after `packages`). Reconnect and retry with the same request ID. Verify it resumes from the first incomplete checkpoint and retains prior completed checkpoints.
-5. Use a signed manifest with an intentionally incorrect SHA-256. Verify staging and activation do not occur.
-6. Use a valid signed release whose post-activation health check is forced to fail. Verify the release switches back atomically, `/var/lib/bottle-agent`, exports, logs, credentials, and configuration remain present, and the job reports `UPDATE_ROLLED_BACK`.
+5. Push a release whose declared SHA-256 doesn't match its bytes (corrupt one byte of an otherwise-valid binary after computing the header). Verify the Pi rejects it before staging or activation, and the previously-active release is untouched.
+6. Push a truncated/broken binary that passes the digest check for its own (short) bytes but fails to run, or otherwise forces the post-activation health check to fail. Verify the release switches back atomically, `/var/lib/bottle-agent`, exports, logs, credentials, and configuration remain present, the job reports `UPDATE_ROLLED_BACK`, and `bottle-tui control update` exits non-zero for this outcome.
 
 ## Automated coverage
 

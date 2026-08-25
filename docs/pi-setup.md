@@ -186,11 +186,11 @@ Radio and GPS presence are checked in a `hardware` phase *after* installation ra
 
 The full manual equivalent, if you'd rather configure Kismet yourself, is Part 1 of the README.
 
-## Known gap
+## Updates
 
-`bottle-tui control update` / the TUI's Update screen are wired to the protocol but the agent-side `Update` handler is a deliberate stub (`"update channel resolution is not implemented yet"`) — there's no release-publishing/signing pipeline yet for it to verify against. Provision and Survey are fully wired.
+`bottle-tui control update --confirm` (or the TUI's Update screen) builds `bottle-agent` from your local checkout, pushes it to the Pi over the same authenticated connection as everything else, and waits for the Pi to report back. See the README's [Pushing an update](../README.md#pushing-an-update) for the full sequence and why activation is boot-verified rather than checked inline.
 
-The same gap is why `bootstrap-pi.sh` builds and pushes the binary from your laptop rather than being a `curl … | bash` one-liner: there is no published release artifact for a script on the Pi to fetch.
+This is also why `bootstrap-pi.sh` builds and pushes the binary from your laptop rather than being a `curl … | bash` one-liner: there is no published release artifact — signed or otherwise — for a script on the Pi to fetch. The laptop is the only source of a release.
 
 ## Verification
 
