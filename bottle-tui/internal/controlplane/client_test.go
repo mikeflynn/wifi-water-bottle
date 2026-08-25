@@ -372,6 +372,88 @@ func TestAwaitRestartReturnsOnceTheVersionMatches(t *testing.T) {
 	}
 }
 
+// TestAwaitRestartReturnsPromptlyOnARollback pins the one case the whole
+// update feature exists to report: the Pi comes back on the PREVIOUS
+// release (not want) because the pushed release failed its health check
+// and was rolled back. ActiveRelease alone would never match want here —
+// the agent deliberately did not activate it — so AwaitRestart must also
+// recognize a terminal LastUpdate that names want as a conclusive verdict,
+// and return promptly rather than waiting out the full timeout only to
+// report a generic "did not come back" error that hides UPDATE_ROLLED_BACK.
+func TestAwaitRestartReturnsPromptlyOnARollback(t *testing.T) {
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		body, _ := json.Marshal(Status{
+			Ready:         true,
+			Version:       "v1",
+			ActiveRelease: "v1",
+			LastUpdate: &UpdateOutcome{
+				Version: "v2",
+				State:   "failed",
+				Message: "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored",
+			},
+		})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	start := time.Now()
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 5*time.Second)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("AwaitRestart() error = %v, want the rollback Status instead", err)
+	}
+	if status.LastUpdate == nil || !strings.Contains(status.LastUpdate.Message, "UPDATE_ROLLED_BACK") {
+		t.Fatalf("status.LastUpdate = %#v, want the rollback outcome preserved", status.LastUpdate)
+	}
+	if elapsed >= 5*time.Second {
+		t.Errorf("AwaitRestart() took %s, want it to return promptly once the rollback is recorded", elapsed)
+	}
+}
+
+// TestAwaitRestartIgnoresAStaleLastUpdateForADifferentVersion pins the
+// subtle failure mode in the rollback fix above: a LastUpdate left over
+// from an earlier, unrelated update (naming some other version) must never
+// be mistaken for this update's verdict. Only ActiveRelease actually
+// reaching want ends the wait here.
+func TestAwaitRestartIgnoresAStaleLastUpdateForADifferentVersion(t *testing.T) {
+	var calls int
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		calls++
+		active := "v1"
+		if calls > 2 {
+			active = "v2"
+		}
+		body, _ := json.Marshal(Status{
+			Ready:         true,
+			Version:       active,
+			ActiveRelease: active,
+			// Stale: names an earlier update ("v1-hotfix"), not the "v2"
+			// AwaitRestart is waiting for.
+			LastUpdate: &UpdateOutcome{Version: "v1-hotfix", State: "failed", Message: "UPDATE_ROLLED_BACK: unrelated"},
+		})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 2*time.Second)
+	if err != nil {
+		t.Fatalf("AwaitRestart() error = %v", err)
+	}
+	if status.ActiveRelease != "v2" {
+		t.Fatalf("status.ActiveRelease = %q, want v2 (stale LastUpdate must not have ended the wait early)", status.ActiveRelease)
+	}
+	if calls < 3 {
+		t.Errorf("calls = %d, want AwaitRestart to have kept polling past the stale LastUpdate", calls)
+	}
+}
+
 func TestAwaitRestartTimesOutClearly(t *testing.T) {
 	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
 		if req.Op != "status" {

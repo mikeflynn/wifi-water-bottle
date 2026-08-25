@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -428,9 +429,21 @@ func sha256Hex(payload []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// AwaitRestart polls Status until ActiveRelease matches want, or timeout
-// elapses. Activating a pushed release restarts the agent, so the connection
-// dies and every dial in between will fail or error out — that is expected
+// AwaitRestart polls Status until the agent reaches a conclusive answer
+// about want, or timeout elapses. "Conclusive" is either of two shapes:
+// ActiveRelease == want (the release activated and is running), or
+// LastUpdate names want and reports a terminal state even though
+// ActiveRelease is something else — exactly what a rollback or a
+// never-activated update looks like, since the agent deliberately comes
+// back on the PREVIOUS release in both cases. Without the second condition,
+// AwaitRestart could never observe the case it exists to report: the
+// operator would wait out the entire timeout only to get a generic "did not
+// come back" error instead of the UPDATE_ROLLED_BACK message already
+// sitting in Status. See conclusiveOutcome for why matching on
+// LastUpdate.Version specifically (not just "LastUpdate is set") matters.
+//
+// Activating a pushed release restarts the agent, so the connection dies
+// and every dial in between will fail or error out — that is expected
 // mid-restart and is swallowed rather than returned. But not every Status
 // error means "still restarting": isRestartTransient classifies out the ones
 // that cannot possibly resolve by waiting (see its doc comment), and those
@@ -446,7 +459,7 @@ func (c *Client) AwaitRestart(ctx context.Context, want string, poll, timeout ti
 	deadline := time.Now().Add(timeout)
 	for {
 		status, err := c.Status(ctx)
-		if err == nil && status.ActiveRelease == want {
+		if err == nil && (status.ActiveRelease == want || conclusiveOutcome(status, want)) {
 			return status, nil
 		}
 		if err != nil && !isRestartTransient(err) {
@@ -460,6 +473,27 @@ func (c *Client) AwaitRestart(ctx context.Context, want string, poll, timeout ti
 			return Status{}, ctx.Err()
 		case <-time.After(poll):
 		}
+	}
+}
+
+// conclusiveOutcome reports whether status.LastUpdate is already a terminal
+// verdict about want, even though the agent is not currently running it.
+// It matches on LastUpdate.Version, not merely on LastUpdate being non-nil:
+// a LastUpdate left over from an earlier, unrelated update names a
+// different version, and treating that stale outcome as this update's
+// answer would end the wait on the wrong result. State is checked against
+// the two terminal values the agent ever records (see
+// bottle-agent/internal/lifecycle.Succeeded/Failed) so an unrecognized or
+// future in-progress state is never mistaken for done.
+func conclusiveOutcome(status Status, want string) bool {
+	if status.LastUpdate == nil || status.LastUpdate.Version != want {
+		return false
+	}
+	switch strings.ToLower(status.LastUpdate.State) {
+	case "succeeded", "failed":
+		return true
+	default:
+		return false
 	}
 }
 

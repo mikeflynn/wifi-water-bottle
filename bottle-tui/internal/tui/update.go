@@ -65,6 +65,15 @@ type updateBuiltMsg struct {
 	err     error
 }
 
+// updatePushStartedMsg marks the moment a push actually begins — i.e. the
+// confirm modal was accepted, not merely opened. It is dispatched as the
+// first step of a tea.Sequence so the phase only ever moves to
+// updatePhasePushing once there is a push in flight to show; that way,
+// canceling the confirm modal (esc, or a mismatched retype) never runs this
+// step at all and the screen simply stays in updatePhaseBuilt, ready for
+// enter to be pressed again.
+type updatePushStartedMsg struct{}
+
 // updatePushedMsg reports whether the binary was accepted by the Pi. It is
 // deliberately silent about what happens next: PushRelease returning
 // successfully means the Pi has the release staged and is about to activate
@@ -122,6 +131,8 @@ func buildReleaseCmd(eng *engine) tea.Cmd {
 	}
 }
 
+func pushStartedCmd() tea.Msg { return updatePushStartedMsg{} }
+
 func pushReleaseCmd(eng *engine, version string, payload []byte) tea.Cmd {
 	return func() tea.Msg {
 		client := eng.clients.get()
@@ -169,6 +180,10 @@ func (m updateModel) Update(msg tea.Msg) (updateModel, tea.Cmd) {
 		m.size = msg.size
 		m.payload = msg.payload
 		return m, nil
+	case updatePushStartedMsg:
+		m.phase = updatePhasePushing
+		m.err = nil
+		return m, m.spinner.Tick
 	case updatePushedMsg:
 		m.err = msg.err
 		if msg.err != nil {
@@ -205,13 +220,18 @@ func (m updateModel) Update(msg tea.Msg) (updateModel, tea.Cmd) {
 				return m, nil
 			}
 			version, payload := m.version, m.payload
-			m.phase = updatePhasePushing
+			// Deliberately does not touch m.phase here: it only moves to
+			// updatePhasePushing once updatePushStartedMsg fires, which
+			// only happens if onConfirm actually runs. Canceling the modal
+			// (esc, or a mismatched retype) must leave the screen exactly
+			// as it was — still updatePhaseBuilt, ready for enter again —
+			// not stuck showing a push that never started.
 			c := newTypedConfirm(
 				"Confirm update",
 				fmt.Sprintf("This activates release %q on the Pi, with automatic rollback if the post-update health check fails. Retype the version to proceed.", version),
-				version, true, pushReleaseCmd(m.eng, version, payload),
+				version, true, tea.Sequence(pushStartedCmd, pushReleaseCmd(m.eng, version, payload)),
 			)
-			return m, tea.Batch(requestConfirm(c), m.spinner.Tick)
+			return m, requestConfirm(c)
 		}
 	}
 	return m, nil
@@ -240,7 +260,14 @@ func (m updateModel) View() string {
 	case updatePhaseAwaitingRestart:
 		out += styleWarn.Render("pushed — the Pi is restarting to activate the release; the connection dropping now is expected, not an error. waiting for it to come back...")
 	case updatePhaseVerified:
-		out += renderUpdateOutcome(m.state, m.message)
+		// A bare AwaitRestart error (e.g. a genuine timeout) carries no
+		// outcome at all — m.state is empty. Rendering "outcome: " in that
+		// case would be a stray, meaningless line sitting above the actual
+		// error printed below; skip it entirely when there is nothing to
+		// report.
+		if m.state != "" {
+			out += renderUpdateOutcome(m.state, m.message)
+		}
 	default:
 		out += styleDim.Render("press b to build the agent from the local checkout and stage a release to push")
 	}

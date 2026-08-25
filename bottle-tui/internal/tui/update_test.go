@@ -72,6 +72,23 @@ func TestUpdateViewSurfacesAPushFailure(t *testing.T) {
 	}
 }
 
+// TestUpdateViewOmitsStrayOutcomeLineOnABareAwaitError pins that a bare
+// AwaitRestart error (e.g. a genuine timeout with no recorded outcome)
+// does not print an empty "outcome: " line above the real error — there is
+// nothing to report beyond the error itself.
+func TestUpdateViewOmitsStrayOutcomeLineOnABareAwaitError(t *testing.T) {
+	m := newUpdateModel(&engine{clients: &clientHolder{}})
+	m, _ = m.Update(updateVerifiedMsg{version: "v2", err: errors.New("agent did not come back on version v2 within 2m0s")})
+
+	view := m.View()
+	if strings.Contains(view, "outcome:") {
+		t.Errorf("view shows a stray outcome line with nothing to report:\n%s", view)
+	}
+	if !strings.Contains(view, "agent did not come back") {
+		t.Errorf("view does not surface the await error:\n%s", view)
+	}
+}
+
 // TestUpdateBKeyBuildsAndShowsProgress pins that pressing b starts a build
 // and the screen does not sit there looking frozen while it runs.
 func TestUpdateBKeyBuildsAndShowsProgress(t *testing.T) {
@@ -117,8 +134,42 @@ func TestUpdateEnterAfterBuildRequestsTypedConfirm(t *testing.T) {
 	if confirmMsg.confirm.typedGate != "v2" {
 		t.Errorf("typedGate = %q, want the built version %q", confirmMsg.confirm.typedGate, "v2")
 	}
-	if m.phase != updatePhasePushing {
-		t.Fatalf("phase = %v, want updatePhasePushing (must not look frozen while the confirm modal is up)", m.phase)
+	// The screen must not jump to "pushing" just because the confirm modal
+	// opened — nothing is in flight yet, and doing so is exactly what left
+	// a canceled confirm stuck (see TestUpdateCancelingConfirmLeavesScreenReadyToRetry).
+	if m.phase != updatePhaseBuilt {
+		t.Fatalf("phase = %v, want updatePhaseBuilt (nothing is pushing until the modal is actually confirmed)", m.phase)
+	}
+}
+
+// TestUpdateCancelingConfirmLeavesScreenReadyToRetry pins the fix for a
+// canceled confirm getting the screen stuck showing "pushing release to the
+// Pi..." forever: opening the modal (enter, while built) must not itself
+// start the push. Confirming does — this test simulates a cancel simply by
+// never invoking the onConfirm cmd the modal was handed (exactly what
+// happens on esc or a mismatched retype: confirmModel.update never calls
+// it) — and checks the screen is still in a state where enter works again.
+func TestUpdateCancelingConfirmLeavesScreenReadyToRetry(t *testing.T) {
+	m := newUpdateModel(newEngine(t.Context(), AppDeps{}))
+	m, _ = m.Update(updateBuiltMsg{version: "v2", size: 1024, payload: []byte("binary")})
+
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected enter to request the confirm modal")
+	}
+	// Cancel: the onConfirm cmd inside the requestConfirmMsg is never run.
+
+	if m.phase != updatePhaseBuilt {
+		t.Fatalf("phase = %v after a canceled confirm, want updatePhaseBuilt", m.phase)
+	}
+	if strings.Contains(strings.ToLower(m.View()), "pushing") {
+		t.Errorf("view claims a push is in progress after a cancel:\n%s", m.View())
+	}
+
+	// enter must work again, proving the screen isn't stuck "busy".
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("expected enter to request the confirm modal again after a cancel")
 	}
 }
 
