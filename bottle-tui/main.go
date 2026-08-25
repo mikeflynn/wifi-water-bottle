@@ -15,6 +15,7 @@ import (
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/model"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/provisioncontrol"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/release"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/tunnel"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/wigle"
 )
@@ -177,6 +178,44 @@ func run(args []string, in io.Reader, out, errOut io.Writer) error {
 	}
 }
 
+// findRepoRoot locates the checkout root (the directory containing
+// bottle-agent) by walking upward from the working directory, rather than
+// assuming bottle-tui is that directory: this binary can be launched from
+// the repo root, from bottle-tui itself, or via `go run` from either.
+func findRepoRoot() (string, error) {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	for {
+		if info, statErr := os.Stat(filepath.Join(dir, "bottle-agent")); statErr == nil && info.IsDir() {
+			return dir, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("could not locate the repo checkout (a bottle-agent directory) above %s", dir)
+		}
+		dir = parent
+	}
+}
+
+// updateOutcomeError reports whether an update's outcome — read back from
+// Status.LastUpdate once AwaitRestart returns — should make `control
+// update` exit non-zero. A rollback is a failure by every measure the Pi
+// reports it with: State "failed" and a message that starts
+// UPDATE_ROLLED_BACK. Either signal alone is enough; this does not require
+// both; a nil outcome (an agent that came back but never recorded one) is
+// left as success rather than guessed at.
+func updateOutcomeError(outcome *controlplane.UpdateOutcome) error {
+	if outcome == nil {
+		return nil
+	}
+	if strings.EqualFold(outcome.State, "failed") || strings.Contains(outcome.Message, "UPDATE_ROLLED_BACK") {
+		return fmt.Errorf("update failed: %s", outcome.Message)
+	}
+	return nil
+}
+
 func dialControlPlane(ctx context.Context) (*controlplane.Client, error) {
 	credentials, err := (controlplane.KeyringStore{}).Load(ctx)
 	if err != nil {
@@ -306,6 +345,51 @@ func runControl(args []string, out, errOut io.Writer) error {
 			return fmt.Errorf("unsupported captures subcommand %q", args[1])
 		}
 	}
+	if args[0] == "update" {
+		// Flags are validated and the agent is built entirely before dialing
+		// the Pi: --confirm requires no network at all, and building the
+		// agent needs only the local checkout, not a paired profile. Only
+		// the push and restart wait need the control-plane connection.
+		fs := flag.NewFlagSet("update", flag.ContinueOnError)
+		fs.SetOutput(errOut)
+		confirm := fs.Bool("confirm", false, "confirm update")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if !*confirm {
+			return errors.New("update requires --confirm")
+		}
+		root, err := findRepoRoot()
+		if err != nil {
+			return err
+		}
+		version, payload, err := release.Build(context.Background(), root)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Built %s (%d bytes)\n", version, len(payload))
+		client, err := dialControlPlane(context.Background())
+		if err != nil {
+			return err
+		}
+		if _, err := client.PushRelease(context.Background(), version, payload); err != nil {
+			return err
+		}
+		// A connection drop right after this is the Pi restarting to
+		// activate the release, not a failure — AwaitRestart treats it that
+		// way and keeps polling.
+		fmt.Fprintf(out, "Pushed %s; waiting for the Pi to restart...\n", version)
+		status, err := client.AwaitRestart(context.Background(), version, 2*time.Second, 120*time.Second)
+		if err != nil {
+			return err
+		}
+		if status.LastUpdate == nil {
+			fmt.Fprintf(out, "Update outcome unknown: active release is %s\n", status.ActiveRelease)
+			return nil
+		}
+		fmt.Fprintf(out, "Update %s: %s (%s)\n", status.LastUpdate.Version, status.LastUpdate.State, status.LastUpdate.Message)
+		return updateOutcomeError(status.LastUpdate)
+	}
 	client, err := dialControlPlane(context.Background())
 	if err != nil {
 		return err
@@ -334,25 +418,6 @@ func runControl(args []string, out, errOut io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(out, "Provision %s: %s (%s)\n", job.ID, job.State, job.Message)
-		return nil
-	case "update":
-		fs := flag.NewFlagSet("update", flag.ContinueOnError)
-		fs.SetOutput(errOut)
-		id := fs.String("request-id", "", "stable request ID")
-		version := fs.String("version", "", "release version")
-		channel := fs.String("channel", "stable", "release channel")
-		confirm := fs.Bool("confirm", false, "confirm update")
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		if *id == "" || *version == "" {
-			return errors.New("update requires --request-id and --version")
-		}
-		job, err := (provisioncontrol.New(client)).Update(context.Background(), provisioncontrol.UpdateRequest{RequestID: *id, Version: *version, Channel: *channel, Confirmed: *confirm})
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Update %s: %s (%s)\n", job.ID, job.State, job.Message)
 		return nil
 	case "survey":
 		if len(args) < 2 || (args[1] != "start" && args[1] != "stop") {

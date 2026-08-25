@@ -79,3 +79,82 @@ func TestControlCapturesFetchRequiresAName(t *testing.T) {
 		t.Fatalf("error = %v, want it to demand --name", err)
 	}
 }
+
+// TestControlUpdateRequiresConfirmBeforeTouchingNetwork pins that --confirm
+// is checked before anything else in `control update` — no local build, no
+// dial to the Pi, no OS keyring lookup. Without this ordering the command
+// would either hang on a real credential store or attempt a real build in
+// every test run.
+func TestControlUpdateRequiresConfirmBeforeTouchingNetwork(t *testing.T) {
+	var out, errOut bytes.Buffer
+	err := run([]string{"control", "update"}, strings.NewReader(""), &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--confirm") {
+		t.Fatalf("error = %v, want it to demand --confirm", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("output = %q, want nothing written before --confirm is checked", out.String())
+	}
+}
+
+// TestUpdateOutcomeErrorFlagsARollback pins the CLI's most important exit
+// code: a rollback must make `control update` fail, never look like an
+// ordinary successful completion.
+func TestUpdateOutcomeErrorFlagsARollback(t *testing.T) {
+	err := updateOutcomeError(&controlplane.UpdateOutcome{
+		Version: "v2",
+		State:   "failed",
+		Message: "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored",
+	})
+	if err == nil {
+		t.Fatal("updateOutcomeError() = nil, want an error for a rollback")
+	}
+	if !strings.Contains(err.Error(), "UPDATE_ROLLED_BACK") {
+		t.Errorf("error = %v, want the rollback message preserved", err)
+	}
+}
+
+// TestUpdateOutcomeErrorAcceptsSuccess pins that a plain successful
+// activation does not get flagged as a failure.
+func TestUpdateOutcomeErrorAcceptsSuccess(t *testing.T) {
+	if err := updateOutcomeError(&controlplane.UpdateOutcome{Version: "v2", State: "succeeded"}); err != nil {
+		t.Errorf("updateOutcomeError() = %v, want nil for a succeeded outcome", err)
+	}
+}
+
+// TestUpdateOutcomeErrorAcceptsNil pins that an agent that came back with no
+// recorded outcome (e.g. an older agent) is not treated as a failure.
+func TestUpdateOutcomeErrorAcceptsNil(t *testing.T) {
+	if err := updateOutcomeError(nil); err != nil {
+		t.Errorf("updateOutcomeError(nil) = %v, want nil", err)
+	}
+}
+
+func TestFindRepoRootLocatesTheCheckoutFromASubdirectory(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "bottle-agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "bottle-tui")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+	if err := os.Chdir(sub); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("findRepoRoot() error = %v", err)
+	}
+	wantReal, _ := filepath.EvalSymlinks(root)
+	gotReal, _ := filepath.EvalSymlinks(got)
+	if gotReal != wantReal {
+		t.Errorf("findRepoRoot() = %q, want %q", got, root)
+	}
+}
