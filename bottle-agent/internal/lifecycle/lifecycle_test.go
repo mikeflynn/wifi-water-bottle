@@ -30,6 +30,7 @@ type fakeHost struct {
 	rollbackErr  error
 	smokeTested  []string
 	smokeErr     error
+	smokeHook    func()
 }
 
 func (h *fakeHost) Architecture() string              { return h.arch }
@@ -65,6 +66,9 @@ func (h *fakeHost) Activate(version string) error {
 	return nil
 }
 func (h *fakeHost) VerifyStaged(version string) error {
+	if h.smokeHook != nil {
+		h.smokeHook()
+	}
 	h.smokeTested = append(h.smokeTested, version)
 	return h.smokeErr
 }
@@ -371,17 +375,30 @@ func TestApplyPushedRejectsAnUnbootableStagedBinary(t *testing.T) {
 	}
 }
 
-// TestApplyPushedRunsTheSmokeCheckBeforeWritingTheMarker pins the ordering:
-// even when the smoke check would succeed, it must run (and be seen to run)
-// strictly before the marker exists — the marker write and Activate are the
-// point of no return, and the smoke check is what's supposed to stand
-// before that point, not after it.
+// TestApplyPushedRunsTheSmokeCheckBeforeWritingTheMarker pins the ordering
+// itself, not just the end state: asserting only that VerifyStaged and
+// Activate both eventually happened would pass even if the smoke check ran
+// AFTER the marker was written and Activate was called — a reordering that
+// would defeat the entire point of the check (the marker/Activate is the
+// point of no return; the smoke check is supposed to stand before it, not
+// after). This uses the same hook pattern
+// TestApplyPushedWritesTheMarkerBeforeActivating uses for the marker/Activate
+// ordering: inspect state from inside the hook the earlier step runs, where
+// a reordering bug is actually observable.
 func TestApplyPushedRunsTheSmokeCheckBeforeWritingTheMarker(t *testing.T) {
 	host := newHost()
 	host.active = "v1"
 	marker := filepath.Join(t.TempDir(), "pending.json")
 	u := NewPushUpdater(host, NewMemoryJobs(), marker)
 	payload := []byte("a fine binary")
+
+	var sawMarkerAlready bool
+	var sawActivateAlready bool
+	host.smokeHook = func() {
+		_, ok, _ := LoadPending(marker)
+		sawMarkerAlready = ok
+		sawActivateAlready = len(host.activated) != 0
+	}
 
 	if _, err := u.ApplyPushed(context.Background(), PushedRelease{
 		JobID: "update-1", Version: "v2", SHA256: SHA256(payload), Payload: payload,
@@ -393,6 +410,12 @@ func TestApplyPushedRunsTheSmokeCheckBeforeWritingTheMarker(t *testing.T) {
 	}
 	if len(host.activated) != 1 || host.activated[0] != "v2" {
 		t.Errorf("activated = %#v, want [v2] once the smoke check passes", host.activated)
+	}
+	if sawMarkerAlready {
+		t.Error("the pending marker already existed when the smoke check ran; it must be written strictly after")
+	}
+	if sawActivateAlready {
+		t.Error("Activate had already been called when the smoke check ran; it must be called strictly after")
 	}
 }
 

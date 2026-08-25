@@ -336,13 +336,19 @@ func TestVerifyStagedAcceptsABinaryThatExitsZero(t *testing.T) {
 	}
 }
 
-func TestVerifyStagedRejectsABinaryThatExitsNonZero(t *testing.T) {
+// TestVerifyStagedAcceptsABinaryThatExitsNonZero pins the fix for rejecting
+// every pre-`version`-subcommand agent build: what bricks a Pi is a binary
+// that cannot exec at all, not one that runs and returns something other
+// than 0. An older bottle-agent build predating this subcommand falls
+// through to runServiceCommand for "version" and exits non-zero — that must
+// still be accepted as a safe rollback target, since it executed just fine.
+func TestVerifyStagedAcceptsABinaryThatExitsNonZero(t *testing.T) {
 	releasesDir := t.TempDir()
 	h := New(WithReleasesDir(releasesDir))
 	writeScript(t, filepath.Join(releasesDir, "v2", "bottle-agent"), 1)
 
-	if err := h.VerifyStaged("v2"); err == nil {
-		t.Fatal("VerifyStaged() error = nil, want an error for a binary that exits non-zero")
+	if err := h.VerifyStaged("v2"); err != nil {
+		t.Fatalf("VerifyStaged() error = %v, want nil: the binary executed, it just exited non-zero", err)
 	}
 }
 

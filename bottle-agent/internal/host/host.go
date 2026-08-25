@@ -298,31 +298,46 @@ func (h *Host) Stage(version string, payload []byte) error {
 	}
 	// fsync the parent directory too, so the rename itself (the directory
 	// entry now pointing at the synced content) survives a power cut, not
-	// just a process crash.
-	dirFile, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("sync release dir: %w", err)
+	// just a process crash. Best-effort: the binary is already staged and
+	// usable at this point (Rename above succeeded), so a failure here is a
+	// durability nicety, not a staging failure — returning an error would
+	// have the job report "stage failed" for a release that is, in fact,
+	// correctly staged and about to be smoke-tested.
+	if dirFile, err := os.Open(dir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
 	}
-	defer dirFile.Close()
-	return dirFile.Sync()
+	return nil
 }
 
 // VerifyStaged smoke-runs a staged release's binary before it is ever
-// activated: `<dest> version` must exit 0 within a short timeout. This is
-// what stands between a corrupt or wrong-architecture push and a bricked
-// Pi — boot verification (Verifier) only runs inside the NEW agent process,
-// so if the staged binary can't even exec, there is no verifier and no
-// rollback: the control plane is gone and recovery needs the SD card. This
-// check runs strictly before the pending marker is written and the symlink
-// flipped, so a rejected binary leaves the active release untouched.
+// activated: `<dest> version` must actually START within a short timeout.
+// This is what stands between a corrupt or wrong-architecture push and a
+// bricked Pi — boot verification (Verifier) only runs inside the NEW agent
+// process, so if the staged binary can't even exec, there is no verifier and
+// no rollback: the control plane is gone and recovery needs the SD card.
+// This check runs strictly before the pending marker is written and the
+// symlink flipped, so a rejected binary leaves the active release untouched.
+//
+// Deliberately NOT required: that the process exits 0. Requiring a clean
+// exit would reject any bottle-agent build that predates this subcommand —
+// including whatever known-good release an operator might want to roll back
+// to by re-pushing it — even though that binary executes perfectly fine and
+// poses no risk of bricking anything. What actually bricks a Pi is a binary
+// that cannot exec at all: truncated, wrong architecture, or not executable.
+// exec.Cmd distinguishes this cleanly: cmd.Start() fails for exactly those
+// cases (ENOEXEC, EACCES, not found); a process that started but exited
+// non-zero, or ran past the timeout and was killed, still started, so it is
+// accepted here.
 func (h *Host) VerifyStaged(version string) error {
 	dest := filepath.Join(h.releasesDir, version, "bottle-agent")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, dest, "version").CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("staged release %s failed to run (rejected before activation): %w: %s", version, err, strings.TrimSpace(string(out)))
+	cmd := exec.CommandContext(ctx, dest, "version")
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("staged release %s could not be started (rejected before activation): %w", version, err)
 	}
+	_ = cmd.Wait()
 	return nil
 }
 
