@@ -60,6 +60,9 @@ func (p paths) serverCert() string   { return filepath.Join(p.pkiDir, "server-ce
 func (p paths) serverKey() string    { return filepath.Join(p.pkiDir, "server-key.pem") }
 func (p paths) pairingsPath() string { return filepath.Join(p.stateDir, "pairings.json") }
 func (p paths) jobsPath() string     { return filepath.Join(p.stateDir, "jobs.json") }
+func (p paths) pendingReleasePath() string {
+	return filepath.Join(p.stateDir, "pending-release.json")
+}
 
 func envOr(key, fallback string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
@@ -156,6 +159,7 @@ func startService(p paths) (*controlplane.Server, error) {
 	provisioner := lifecycle.NewProvisioner(h, jobs)
 	bus := eventbus.New(0)
 	handler := agent.New(provisioner, h, bus)
+	handler.SetUpdater(lifecycle.NewPushUpdater(h, jobs, p.pendingReleasePath()))
 	// Read on each Status call, so provisioning a Pi mid-session surfaces the
 	// new Kismet login without restarting the service.
 	handler.SetKismetCredentials(func() (string, string) {
@@ -167,6 +171,15 @@ func startService(p paths) (*controlplane.Server, error) {
 	handler.SetReleaseInfo(func() (string, string, *controlplane.UpdateOutcome) {
 		return version, h.ActiveRelease(), nil
 	})
+
+	// A pending marker from an update applied on the previous boot is
+	// resolved here, before the control plane starts serving: a rolled-back
+	// or abandoned update is a normal, reportable outcome, not a reason to
+	// refuse to start the service.
+	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 60*time.Second)
+	if pending, err := verifier.VerifyPending(); err != nil {
+		fmt.Fprintf(os.Stderr, "pending release %s: %v\n", pending.Version, err)
+	}
 
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {

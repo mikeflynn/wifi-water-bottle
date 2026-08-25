@@ -60,10 +60,10 @@ func TestPersistentPairingStoreRetainsAllowlistMetadata(t *testing.T) {
 
 func TestNewServerRejectsNonFixedAddressAndNonMTLSConfig(t *testing.T) {
 	p := NewPairingStore()
-	if _, err := NewServer("127.0.0.1:7443", &tls.Config{}, p, fakeHandler{}); err == nil {
+	if _, err := NewServer("127.0.0.1:7443", &tls.Config{}, p, &fakeHandler{}); err == nil {
 		t.Fatal("accepted non-fixed endpoint")
 	}
-	if _, err := NewServer(ListenAddress, &tls.Config{}, p, fakeHandler{}); err == nil {
+	if _, err := NewServer(ListenAddress, &tls.Config{}, p, &fakeHandler{}); err == nil {
 		t.Fatal("accepted non-mTLS config")
 	}
 }
@@ -71,7 +71,7 @@ func TestNewServerRejectsNonFixedAddressAndNonMTLSConfig(t *testing.T) {
 func TestDispatchReportsHistoryGapAsResyncRequired(t *testing.T) {
 	var wire bytes.Buffer
 	enc := &safeEncoder{enc: json.NewEncoder(&wire)}
-	s := &Server{handler: gapHandler{}}
+	s := &Server{handler: &gapHandler{}}
 	if s.dispatch(context.Background(), enc, wireMessage{Type: "request", Op: "events_subscribe", LastSequence: 1}) {
 		t.Fatal("event subscription unexpectedly switched protocols")
 	}
@@ -444,6 +444,8 @@ type fakeHandler struct {
 	captureBody         string
 	captureSizeOverride int64
 	openErr             error
+	pushedVersion       string
+	pushedPayload       []byte
 }
 type gapHandler struct{ fakeHandler }
 
@@ -453,6 +455,10 @@ func (fakeHandler) Provision(context.Context, json.RawMessage, bool) (lifecycle.
 }
 func (fakeHandler) Update(context.Context, json.RawMessage, bool) (lifecycle.Job, error) {
 	return lifecycle.Job{}, nil
+}
+func (h *fakeHandler) PushRelease(_ context.Context, version, _ string, payload []byte) (lifecycle.Job, error) {
+	h.pushedVersion, h.pushedPayload = version, payload
+	return lifecycle.Job{ID: "update-" + version, State: lifecycle.Running, Phase: "activating"}, nil
 }
 func (fakeHandler) Survey(context.Context, bool, bool) error { return nil }
 func (fakeHandler) Events(context.Context, uint64) (<-chan Event, error) {
@@ -530,5 +536,84 @@ func TestCaptureFetchScrubsTheServerSidePathFromOpenErrors(t *testing.T) {
 	}
 	if !strings.Contains(response.Error, "Kismet-1.wiglecsv") {
 		t.Fatalf("expected the client-supplied name in the error, got %q", response.Error)
+	}
+}
+
+// TestAgentPushRejectsAnOversizedDeclaration pins that a declared size over
+// maxPushBytes is refused before any bytes are read off the connection —
+// there is no payload attached to this request at all, so a bug that read
+// before checking would hang or error rather than reply cleanly.
+func TestAgentPushRejectsAnOversizedDeclaration(t *testing.T) {
+	client, cleanup := newTestConnection(t, &fakeHandler{}, nil)
+	defer cleanup()
+
+	payload, _ := json.Marshal(map[string]any{"version": "v2", "size_bytes": (256 << 20) + 1, "sha256": strings.Repeat("a", 64)})
+	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "push-1",
+		Op: "agent_push", Confirm: true, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+
+	var response wireMessage
+	if err := client.dec.Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.OK {
+		t.Error("expected an oversized push to be refused before any bytes are read")
+	}
+}
+
+func TestAgentPushRequiresConfirmation(t *testing.T) {
+	client, cleanup := newTestConnection(t, &fakeHandler{}, nil)
+	defer cleanup()
+
+	payload, _ := json.Marshal(map[string]any{"version": "v2", "size_bytes": 4, "sha256": strings.Repeat("a", 64)})
+	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "push-2",
+		Op: "agent_push", Confirm: false, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+
+	var response wireMessage
+	if err := client.dec.Decode(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.OK {
+		t.Error("expected an unconfirmed push to be refused")
+	}
+}
+
+// TestAgentPushStreamsThePayloadToTheHandler pins the full happy path: the
+// ack before the raw handoff must carry no trailing newline (or the first
+// byte of the binary would be swallowed as if it were JSON whitespace — see
+// the tunnel op's own test for why that matters), and the decoder's buffered
+// bytes must be recovered via io.MultiReader before reading the rest of the
+// binary off the connection, exactly like capture_fetch's receive side.
+func TestAgentPushStreamsThePayloadToTheHandler(t *testing.T) {
+	binary := []byte("agent binary bytes")
+	handler := &fakeHandler{}
+	client, cleanup := newTestConnection(t, handler, nil)
+	defer cleanup()
+
+	payload, _ := json.Marshal(map[string]any{"version": "v2", "size_bytes": len(binary), "sha256": digestOf(binary)})
+	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "push-3",
+		Op: "agent_push", Confirm: true, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	var ack wireMessage
+	if err := client.dec.Decode(&ack); err != nil || !ack.OK {
+		t.Fatalf("ack = %#v, err = %v", ack, err)
+	}
+	if _, err := client.conn.Write(binary); err != nil {
+		t.Fatal(err)
+	}
+
+	var final wireMessage
+	if err := client.dec.Decode(&final); err != nil {
+		t.Fatalf("decode final response: %v", err)
+	}
+	if !final.OK {
+		t.Fatalf("final = %#v", final)
+	}
+	if string(handler.pushedPayload) != string(binary) || handler.pushedVersion != "v2" {
+		t.Errorf("handler received %q for version %q", handler.pushedPayload, handler.pushedVersion)
 	}
 }

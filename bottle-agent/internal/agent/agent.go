@@ -25,12 +25,12 @@ type Runner interface {
 
 // Handler implements controlplane.Handler.
 //
-// It does not yet hold a *lifecycle.Updater: Update() below is a stub. Doing
-// real updates requires resolving a (version, channel) pair into a signed
-// lifecycle.ReleaseManifest{URL, SHA256}, which needs a release-publishing
-// format and hosting story that doesn't exist yet — deliberately out of
-// scope for Pi-side bootstrap. lifecycle.Updater is otherwise ready to be
-// wired in (see lifecycle.NewUpdater) once that exists.
+// Updates arrive as a release binary pushed directly over the control plane
+// connection (the agent_push wire op; see PushRelease), not as a signed
+// manifest pointing at a URL — there is no release-publishing/hosting story
+// for the latter, and none is needed for the former. Update() is the older
+// typed-JSON (version, channel) entry point; it is kept only to point
+// callers at agent_push instead of resolving anything itself.
 type Handler struct {
 	provisioner *lifecycle.Provisioner
 	runner      Runner
@@ -38,6 +38,10 @@ type Handler struct {
 
 	mu          sync.Mutex
 	surveyState string
+	// updater applies a pushed release. Nil until SetUpdater is called (and
+	// in tests that never configure one), in which case PushRelease reports
+	// a clear "no updater configured" error rather than a nil-pointer panic.
+	updater *lifecycle.Updater
 	// kismetCredentials is read on every Status call rather than cached, so
 	// provisioning a Pi mid-session surfaces the new login without a restart.
 	kismetCredentials func() (username, password string)
@@ -59,6 +63,14 @@ func (h *Handler) SetKismetCredentials(read func() (string, string)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.kismetCredentials = read
+}
+
+// SetUpdater installs the *lifecycle.Updater PushRelease delegates to.
+// Without it, PushRelease reports a clear "no updater configured" error.
+func (h *Handler) SetUpdater(updater *lifecycle.Updater) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.updater = updater
 }
 
 // SetReleaseInfo installs the source of the running version, active release,
@@ -102,16 +114,33 @@ func (h *Handler) Provision(ctx context.Context, payload json.RawMessage, confir
 	return job, err
 }
 
+// Update is the older typed-JSON (version, channel) update entry point. It
+// never resolves anything itself: updates are pushed directly as a binary
+// over the agent_push wire op (see PushRelease), which this simply directs
+// callers to.
 func (h *Handler) Update(ctx context.Context, payload json.RawMessage, confirm bool) (lifecycle.Job, error) {
 	if !confirm {
 		return lifecycle.Job{}, errors.New("explicit confirmation is required for updates")
 	}
-	// NOTE: resolving a (version, channel) request into a signed
-	// lifecycle.ReleaseManifest{URL, SHA256} is not implemented yet — there
-	// is no release-publishing pipeline for it to verify against.
-	// lifecycle.Updater (see lifecycle.NewUpdater) is otherwise ready to be
-	// wired in once that exists.
-	return lifecycle.Job{}, errors.New("update channel resolution is not implemented yet")
+	return lifecycle.Job{}, errors.New("update by channel/version is not supported; push the release binary via agent_push instead")
+}
+
+// PushRelease is the agent_push wire op's handler: it hands a release binary
+// received directly over the control plane connection to the configured
+// *lifecycle.Updater for staging and activation.
+func (h *Handler) PushRelease(ctx context.Context, version, sha256Hex string, payload []byte) (lifecycle.Job, error) {
+	h.mu.Lock()
+	updater := h.updater
+	h.mu.Unlock()
+	if updater == nil {
+		return lifecycle.Job{}, errors.New("no updater is configured")
+	}
+	return updater.ApplyPushed(ctx, lifecycle.PushedRelease{
+		JobID:   "update-" + version,
+		Version: version,
+		SHA256:  sha256Hex,
+		Payload: payload,
+	})
 }
 
 func (h *Handler) Survey(ctx context.Context, start bool, confirm bool) error {

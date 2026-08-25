@@ -72,6 +72,11 @@ type Handler interface {
 	Events(context.Context, uint64) (<-chan Event, error)
 	Captures(context.Context) ([]captures.File, error)
 	CaptureOpen(context.Context, string) (io.ReadCloser, captures.File, error)
+	// PushRelease is the agent_push wire op's handler: a paired laptop hands
+	// over a release binary directly over the already-authenticated
+	// connection (see (*Server).handle's "agent_push" case), rather than a
+	// signed manifest pointing at a URL.
+	PushRelease(ctx context.Context, version, sha256Hex string, payload []byte) (lifecycle.Job, error)
 }
 
 type PairingStore struct {
@@ -330,6 +335,66 @@ func (s *Server) handle(conn net.Conn) {
 			_ = enc.encodeBlobResponse(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: header}, bytes.NewReader(payload), file.SizeBytes)
 			return
 		}
+		if req.Op == "agent_push" {
+			var header BlobHeader
+			if err := json.Unmarshal(req.Payload, &header); err != nil {
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "decode push header"})
+				return
+			}
+			var pushed struct {
+				Version string `json:"version"`
+			}
+			_ = json.Unmarshal(req.Payload, &pushed)
+			switch {
+			case !req.Confirm:
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "explicit confirmation is required for updates"})
+				return
+			case pushed.Version == "" || header.SHA256 == "":
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "push requires version and sha256"})
+				return
+			case header.SizeBytes <= 0 || header.SizeBytes > maxPushBytes:
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "declared release size is out of range"})
+				return
+			}
+			// Unlike capture_fetch's blob (server -> client), the raw bytes
+			// here flow client -> server: this ack is the last framed message
+			// before the raw handoff, so it must carry no trailing newline,
+			// exactly like the tunnel op's ack (see encodeNoNewline's doc
+			// comment) — otherwise that stray byte rides in front of the
+			// binary and the MultiReader recovery below would see it as the
+			// payload's first byte.
+			if err := enc.encodeNoNewline(wireMessage{Type: "response", ID: req.ID, OK: true}); err != nil {
+				return
+			}
+			// The decoder buffers ahead, so the first bytes of the binary may
+			// already be sitting in its own buffer rather than still on the
+			// connection — recovered the same way capture_fetch's receiving
+			// side (and the tunnel handoff) has to. dec.Buffered() at this
+			// exact point can *only* hold the request frame's own trailing
+			// delimiter (a single '\n' from the client's json.Encoder.Encode)
+			// — the client is still blocked reading our ack and cannot have
+			// written any binary yet — so any purely-whitespace prefix here
+			// is that delimiter, not payload, and is trimmed. This is not
+			// the "skip leading whitespace of the binary" mistake: it is
+			// bounded to this one decoder snapshot, taken before a single
+			// payload byte could exist on the wire.
+			residue, _ := io.ReadAll(dec.Buffered())
+			residue = bytes.TrimLeft(residue, " \t\r\n")
+			var body bytes.Buffer
+			source := io.MultiReader(bytes.NewReader(residue), stream)
+			if err := ReceiveBlob(source, header.SizeBytes, header.SHA256, &body); err != nil {
+				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: err.Error()})
+				return
+			}
+			job, err := s.handler.PushRelease(context.Background(), pushed.Version, header.SHA256, body.Bytes())
+			respBody, _ := json.Marshal(job)
+			m := wireMessage{Type: "response", ID: req.ID, OK: err == nil, Payload: respBody}
+			if err != nil {
+				m.Error = err.Error()
+			}
+			_ = enc.Encode(m)
+			return
+		}
 		if s.dispatch(context.Background(), enc, req) {
 			return
 		}
@@ -395,6 +460,12 @@ func (s *Server) dispatch(ctx context.Context, enc *safeEncoder, req wireMessage
 // declared-size cap the design doc specifies for the (not yet implemented)
 // release-push direction, kept consistent here rather than picked fresh.
 const maxCaptureBytes = 256 << 20
+
+// maxPushBytes caps how large a pushed release binary the server will accept
+// over agent_push. It is refused before any bytes are read (the declared
+// size in the header, not the actual transfer, is what's checked), matching
+// the 256 MiB cap the design doc specifies for the release-push direction.
+const maxPushBytes = 256 << 20
 
 // hashedCapture reads a capture into memory so its digest can be sent in the
 // header before the bytes. The caller has already refused anything over

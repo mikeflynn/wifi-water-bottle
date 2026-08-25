@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
@@ -103,6 +104,50 @@ func TestUpdateIsNotYetImplemented(t *testing.T) {
 	}
 	if _, err := h.Update(context.Background(), nil, false); err == nil {
 		t.Fatalf("expected confirmation-required error to take precedence")
+	}
+}
+
+// TestUpdateIsNoLongerAStub pins that the old "update channel resolution is
+// not implemented yet" stub text is gone: PushRelease is now the real entry
+// point for a pushed release, and Update (the typed-JSON channel/version
+// path) should point callers at it instead of claiming to be unimplemented.
+func TestUpdateIsNoLongerAStub(t *testing.T) {
+	h, _, _ := newHandler()
+
+	_, err := h.PushRelease(context.Background(), "v2", "deadbeef", []byte("binary"))
+	if err != nil && strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("PushRelease still reports the old stub error: %v", err)
+	}
+}
+
+// TestPushReleaseDelegatesToTheConfiguredUpdater exercises PushRelease's
+// happy path end to end through a real *lifecycle.Updater backed by a fake
+// host, confirming the handler actually wires the payload through rather
+// than merely not returning the old stub text.
+func TestPushReleaseDelegatesToTheConfiguredUpdater(t *testing.T) {
+	h, _, _ := newHandler()
+	markerPath := filepath.Join(t.TempDir(), "pending-release.json")
+	jobs := lifecycle.NewMemoryJobs()
+	updater := lifecycle.NewPushUpdater(combinedHost{fakeRunner: &fakeRunner{}}, jobs, markerPath)
+	h.SetUpdater(updater)
+
+	binary := []byte("agent binary bytes")
+	job, err := h.PushRelease(context.Background(), "v2", lifecycle.SHA256(binary), binary)
+	if err != nil {
+		t.Fatalf("PushRelease() error = %v", err)
+	}
+	if job.State != lifecycle.Running {
+		t.Fatalf("job state = %s, want Running (ApplyPushed returns before activation completes)", job.State)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected a pending marker to be written: %v", err)
+	}
+}
+
+func TestPushReleaseFailsClearlyWithoutAConfiguredUpdater(t *testing.T) {
+	h, _, _ := newHandler()
+	if _, err := h.PushRelease(context.Background(), "v2", "deadbeef", []byte("binary")); err == nil {
+		t.Fatal("expected an error when no updater is configured")
 	}
 }
 

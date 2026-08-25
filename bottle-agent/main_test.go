@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/siteconfig"
 )
@@ -151,6 +152,51 @@ func TestStartServiceLoadsValidPKI(t *testing.T) {
 	}
 	if _, err := tls.LoadX509KeyPair(p.serverCert(), p.serverKey()); err != nil {
 		t.Fatalf("server cert/key is not a valid TLS key pair: %v", err)
+	}
+}
+
+// TestStartServiceVerifiesPendingReleaseBeforeServingAndDoesNotAbortStartup
+// pins two things: the boot verifier runs before startService reaches the
+// listener bind step (a pending marker naming a version that was never
+// activated is decided and cleared here), and a failed verification is a
+// normal, reportable outcome rather than a reason to refuse to start — the
+// function must still get as far as attempting the (sandboxed, doomed)
+// mTLS listener bind, exactly like TestStartServiceLoadsValidPKI without a
+// marker present.
+func TestStartServiceVerifiesPendingReleaseBeforeServingAndDoesNotAbortStartup(t *testing.T) {
+	p := testPaths(t)
+	var out bytes.Buffer
+	if _, err := doSetup(p, "laptop-profile", filepath.Join(t.TempDir(), "profiles"), &out); err != nil {
+		t.Fatalf("doSetup() error = %v", err)
+	}
+	if err := os.MkdirAll(p.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// host.New() in this sandbox has never activated anything, so
+	// ActiveRelease() reports "" — naming any non-empty version here makes
+	// the marker one the verifier must reject as never-activated, without
+	// needing a real health check (systemctl/network) to be reachable.
+	pending := lifecycle.Pending{Version: "v2", JobID: "update-v2"}
+	if err := lifecycle.WritePending(p.pendingReleasePath(), pending); err != nil {
+		t.Fatalf("WritePending() error = %v", err)
+	}
+
+	_, err := startService(p)
+	if err == nil || !strings.Contains(err.Error(), "start control plane") {
+		t.Fatalf("expected startService to still reach the listener bind step despite a failed verification, got: %v", err)
+	}
+
+	if _, statErr := os.Stat(p.pendingReleasePath()); !os.IsNotExist(statErr) {
+		t.Fatalf("expected the pending marker to be cleared after verification runs, stat err = %v", statErr)
+	}
+
+	jobs, err := lifecycle.NewFileJobs(p.jobsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, ok := jobs.Get("update-v2")
+	if !ok || job.State != lifecycle.Failed {
+		t.Fatalf("expected job update-v2 to be recorded as Failed by the verifier, got %+v (ok=%v)", job, ok)
 	}
 }
 
