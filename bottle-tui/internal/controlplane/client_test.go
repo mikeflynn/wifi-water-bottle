@@ -11,10 +11,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"net"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/provisioncontrol"
 )
 
 func TestNewClientRequiresPinnedCredentialsAndFixedPiAddress(t *testing.T) {
@@ -314,6 +318,76 @@ func TestFetchCaptureHandlesAHeaderAndLargeBlobWrittenInOneWrite(t *testing.T) {
 	}
 	if !bytes.Equal(got.Bytes(), body) {
 		t.Fatalf("got %d bytes, want %d bytes matching body", got.Len(), len(body))
+	}
+}
+
+func TestPushReleaseSendsHeaderThenBytes(t *testing.T) {
+	binary := []byte("agent binary")
+	var received []byte
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "agent_push" {
+			return
+		}
+		var header BlobHeader
+		_ = json.Unmarshal(req.Payload, &header)
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true})
+		buf := make([]byte, header.SizeBytes)
+		_, _ = io.ReadFull(conn, buf)
+		received = buf
+		body, _ := json.Marshal(provisioncontrol.Job{ID: req.ID, State: "running"})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	if _, err := srv.client.PushRelease(context.Background(), "v2", binary); err != nil {
+		t.Fatalf("PushRelease() error = %v", err)
+	}
+	if string(received) != string(binary) {
+		t.Errorf("Pi received %q, want %q", received, binary)
+	}
+}
+
+func TestAwaitRestartReturnsOnceTheVersionMatches(t *testing.T) {
+	var calls int
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		calls++
+		version := "v1"
+		if calls > 1 {
+			version = "v2"
+		}
+		body, _ := json.Marshal(Status{Ready: true, Version: version, ActiveRelease: version})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 2*time.Second)
+	if err != nil {
+		t.Fatalf("AwaitRestart() error = %v", err)
+	}
+	if status.Version != "v2" {
+		t.Errorf("status = %#v", status)
+	}
+}
+
+func TestAwaitRestartTimesOutClearly(t *testing.T) {
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		body, _ := json.Marshal(Status{Ready: true, Version: "v1", ActiveRelease: "v1"})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	_, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 100*time.Millisecond)
+	if err == nil {
+		t.Fatal("AwaitRestart() error = nil, want a timeout")
+	}
+	if !strings.Contains(err.Error(), "v2") {
+		t.Errorf("error = %v, want it to name the version that never arrived", err)
 	}
 }
 

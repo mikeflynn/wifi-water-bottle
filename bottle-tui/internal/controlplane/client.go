@@ -3,9 +3,12 @@ package controlplane
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -343,6 +346,109 @@ func (c *Client) FetchCapture(ctx context.Context, name string, dst io.Writer) (
 		return header, err
 	}
 	return header, nil
+}
+
+// PushRelease hands a built agent binary to the Pi over agent_push, mirroring
+// FetchCapture's shape but in the opposite direction: client sends the blob,
+// server sends the job back. It deliberately does not take c.mu, for the
+// same reason FetchCapture doesn't — a multi-megabyte upload would otherwise
+// freeze Status polling (and everything else sharing the lock) for its
+// duration, and open() dials its own fresh connection so there is no shared
+// mutable state here for the lock to protect.
+//
+// The request naming this push (version, size, digest) is written with
+// json.Marshal plus a raw Write rather than r.enc.Encode, matching the
+// tunnel op in tunnel/mtls.go and the agent_push handler's own ack: this
+// codebase's convention is that any framed message immediately followed by a
+// raw byte stream on the same connection must carry no trailing newline,
+// because the Pi does no receiver-side trimming to compensate — a payload
+// whose first byte happens to be 0x0A would otherwise be corrupted and hang
+// forever waiting on a byte ReceiveBlob already consumed as whitespace.
+func (c *Client) PushRelease(ctx context.Context, version string, payload []byte) (provisioncontrol.Job, error) {
+	r, err := c.open(ctx)
+	if err != nil {
+		return provisioncontrol.Job{}, err
+	}
+	defer r.close()
+	if _, err := r.call(ctx, wireMessage{Type: "hello", Version: protocolVersion, ClientID: c.clientID}); err != nil {
+		return provisioncontrol.Job{}, err
+	}
+
+	header := BlobHeader{SizeBytes: int64(len(payload)), SHA256: sha256Hex(payload)}
+	body, err := json.Marshal(struct {
+		Version   string `json:"version"`
+		SizeBytes int64  `json:"size_bytes"`
+		SHA256    string `json:"sha256"`
+	}{Version: version, SizeBytes: header.SizeBytes, SHA256: header.SHA256})
+	if err != nil {
+		return provisioncontrol.Job{}, err
+	}
+	reqMsg, err := json.Marshal(wireMessage{Type: "request", Version: protocolVersion, ID: "agent-push", Op: "agent_push", Confirm: true, Payload: body})
+	if err != nil {
+		return provisioncontrol.Job{}, err
+	}
+	if _, err := r.conn.Write(reqMsg); err != nil {
+		return provisioncontrol.Job{}, fmt.Errorf("send agent_push request: %w", err)
+	}
+
+	var ack wireMessage
+	if err := r.dec.Decode(&ack); err != nil {
+		return provisioncontrol.Job{}, fmt.Errorf("read agent_push ack: %w", err)
+	}
+	if !ack.OK {
+		if ack.Error != "" {
+			return provisioncontrol.Job{}, errors.New(ack.Error)
+		}
+		return provisioncontrol.Job{}, errors.New("agent_push rejected")
+	}
+
+	if err := SendBlob(r.conn, bytes.NewReader(payload), header.SizeBytes); err != nil {
+		return provisioncontrol.Job{}, err
+	}
+
+	var final wireMessage
+	if err := r.dec.Decode(&final); err != nil {
+		return provisioncontrol.Job{}, fmt.Errorf("read agent_push response: %w", err)
+	}
+	if !final.OK {
+		if final.Error != "" {
+			return provisioncontrol.Job{}, errors.New(final.Error)
+		}
+		return provisioncontrol.Job{}, errors.New("agent_push failed")
+	}
+	var job provisioncontrol.Job
+	if err := json.Unmarshal(final.Payload, &job); err != nil {
+		return job, fmt.Errorf("decode agent_push job: %w", err)
+	}
+	return job, nil
+}
+
+func sha256Hex(payload []byte) string {
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
+// AwaitRestart polls Status until ActiveRelease matches want, or timeout
+// elapses. Activating a pushed release restarts the agent, so the connection
+// dies and every dial in between will fail or error out — that is expected
+// mid-restart, not a failure, so only the timeout itself is ever returned as
+// an error. It does not busy-poll: each attempt is spaced by poll, the
+// interval the caller chose.
+func (c *Client) AwaitRestart(ctx context.Context, want string, poll, timeout time.Duration) (Status, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if status, err := c.Status(ctx); err == nil && status.ActiveRelease == want {
+			return status, nil
+		}
+		if time.Now().After(deadline) {
+			return Status{}, fmt.Errorf("agent did not come back on version %s within %s", want, timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return Status{}, ctx.Err()
+		case <-time.After(poll):
+		}
+	}
 }
 
 func NewMTLSOpener(c *Client) (tunnel.StreamOpener, error) {
