@@ -91,7 +91,13 @@ type updatePushStartedMsg struct{}
 // be read after the fact.
 type updatePushedMsg struct {
 	baseline *controlplane.UpdateOutcome
-	err      error
+	// baselineActive is the ActiveRelease read at the same moment as
+	// baseline, immediately before PushRelease. AwaitRestart needs it to
+	// recognize a same-version, different-digest re-push: in that case
+	// ActiveRelease already equals the pushed version at the very first
+	// poll, before any restart has happened, so it can't be trusted alone.
+	baselineActive string
+	err            error
 }
 
 // updateVerifiedMsg carries the result of waiting for the Pi to come back
@@ -163,17 +169,17 @@ func pushReleaseCmd(eng *engine, version string, payload []byte) tea.Cmd {
 		if _, err := client.PushRelease(eng.ctx, version, payload); err != nil {
 			return updatePushedMsg{err: err}
 		}
-		return updatePushedMsg{baseline: baselineStatus.LastUpdate}
+		return updatePushedMsg{baseline: baselineStatus.LastUpdate, baselineActive: baselineStatus.ActiveRelease}
 	}
 }
 
-func awaitRestartCmd(eng *engine, version string, baseline *controlplane.UpdateOutcome) tea.Cmd {
+func awaitRestartCmd(eng *engine, version, baselineActive string, baseline *controlplane.UpdateOutcome) tea.Cmd {
 	return func() tea.Msg {
 		client := eng.clients.get()
 		if client == nil {
 			return updateVerifiedMsg{version: version, err: errors.New("no paired profile loaded")}
 		}
-		status, err := client.AwaitRestart(eng.ctx, version, baseline, 2*time.Second, 120*time.Second)
+		status, err := client.AwaitRestart(eng.ctx, version, baselineActive, baseline, 2*time.Second, 120*time.Second)
 		if err != nil {
 			return updateVerifiedMsg{version: version, err: err}
 		}
@@ -212,7 +218,7 @@ func (m updateModel) Update(msg tea.Msg) (updateModel, tea.Cmd) {
 			return m, nil
 		}
 		m.phase = updatePhaseAwaitingRestart
-		return m, tea.Batch(awaitRestartCmd(m.eng, m.version, msg.baseline), m.spinner.Tick)
+		return m, tea.Batch(awaitRestartCmd(m.eng, m.version, msg.baselineActive, msg.baseline), m.spinner.Tick)
 	case updateVerifiedMsg:
 		m.phase = updatePhaseVerified
 		m.version = msg.version

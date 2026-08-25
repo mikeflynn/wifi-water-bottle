@@ -457,12 +457,29 @@ func sha256Hex(payload []byte) string {
 // does not busy-poll). If a class of error is ambiguous, err on treating it
 // as transient: guessing wrong that way only costs a slower error, whereas
 // guessing wrong the other way aborts a legitimate restart in progress.
-func (c *Client) AwaitRestart(ctx context.Context, want string, baseline *UpdateOutcome, poll, timeout time.Duration) (Status, error) {
+// baselineActive is the pre-push ActiveRelease, read at the same moment as
+// baseline (the pre-push LastUpdate). It matters for exactly one case: a
+// same-version, different-digest re-push (see lifecycle.Job.Digest on the
+// agent side, which now makes that a normal re-apply rather than a no-op).
+// In that case ActiveRelease already equals want at the very first poll —
+// the Pi hasn't restarted yet, it just happened to already be running that
+// version string — so treating status.ActiveRelease == want as evidence of
+// anything would report success before the push even landed, and would keep
+// reporting success straight through a subsequent rollback. When want ==
+// baselineActive, only a NEW terminal LastUpdate (via conclusiveOutcome) is
+// accepted as evidence; when the version actually differs from what was
+// running before, ActiveRelease == want is restored as sufficient, exactly
+// as before this fix.
+func (c *Client) AwaitRestart(ctx context.Context, want, baselineActive string, baseline *UpdateOutcome, poll, timeout time.Duration) (Status, error) {
 	deadline := time.Now().Add(timeout)
+	sameVersionRepush := want == baselineActive
 	for {
 		status, err := c.Status(ctx)
-		if err == nil && (status.ActiveRelease == want || conclusiveOutcome(status, want, baseline)) {
-			return status, nil
+		if err == nil {
+			activeMatches := !sameVersionRepush && status.ActiveRelease == want
+			if activeMatches || conclusiveOutcome(status, want, baseline) {
+				return status, nil
+			}
 		}
 		if err != nil && !isRestartTransient(err) {
 			return Status{}, fmt.Errorf("agent did not come back on version %s: %w", want, err)

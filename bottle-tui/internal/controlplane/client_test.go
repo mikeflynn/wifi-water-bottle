@@ -363,7 +363,7 @@ func TestAwaitRestartReturnsOnceTheVersionMatches(t *testing.T) {
 	})
 	defer srv.Close()
 
-	status, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 2*time.Second)
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", "v1", nil, 10*time.Millisecond, 2*time.Second)
 	if err != nil {
 		t.Fatalf("AwaitRestart() error = %v", err)
 	}
@@ -400,7 +400,7 @@ func TestAwaitRestartReturnsPromptlyOnARollback(t *testing.T) {
 	defer srv.Close()
 
 	start := time.Now()
-	status, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 5*time.Second)
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", "v1", nil, 10*time.Millisecond, 5*time.Second)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -442,7 +442,7 @@ func TestAwaitRestartIgnoresAStaleLastUpdateForADifferentVersion(t *testing.T) {
 	})
 	defer srv.Close()
 
-	status, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 2*time.Second)
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", "v1", nil, 10*time.Millisecond, 2*time.Second)
 	if err != nil {
 		t.Fatalf("AwaitRestart() error = %v", err)
 	}
@@ -489,7 +489,7 @@ func TestAwaitRestartIgnoresAStaleOutcomeFromASameVersionRetry(t *testing.T) {
 	})
 	defer srv.Close()
 
-	status, err := srv.client.AwaitRestart(context.Background(), "v2", baseline, 10*time.Millisecond, 2*time.Second)
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", "v1", baseline, 10*time.Millisecond, 2*time.Second)
 	if err != nil {
 		t.Fatalf("AwaitRestart() error = %v", err)
 	}
@@ -498,6 +498,81 @@ func TestAwaitRestartIgnoresAStaleOutcomeFromASameVersionRetry(t *testing.T) {
 	}
 	if calls < 3 {
 		t.Errorf("calls = %d, want AwaitRestart to have kept polling past the outcome matching the baseline", calls)
+	}
+}
+
+// TestAwaitRestartDoesNotTreatActiveReleaseAloneAsSuccessOnASameVersionRepush
+// pins the fix for a false-success case a same-version, different-digest
+// re-push newly makes reachable (see lifecycle.Job.Digest on the agent
+// side): when want equals the version that was ALREADY active before this
+// push (baselineActive), status.ActiveRelease == want is true from the very
+// first poll — the Pi hasn't restarted at all yet, it just happens to still
+// be running that version string. Without this fix AwaitRestart would report
+// success immediately, and would keep reporting success straight through a
+// subsequent rollback to the same version. Only a genuinely NEW terminal
+// LastUpdate (via conclusiveOutcome) may end the wait in this case.
+func TestAwaitRestartDoesNotTreatActiveReleaseAloneAsSuccessOnASameVersionRepush(t *testing.T) {
+	baseline := &UpdateOutcome{Version: "v2", State: "succeeded", Message: "update activated and verified after restart"}
+	fresh := &UpdateOutcome{Version: "v2", State: "failed", Message: "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored"}
+	var calls int
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		calls++
+		// ActiveRelease reports "v2" (== want == baselineActive) on every
+		// poll, exactly as it would immediately after a same-version re-push
+		// before any restart has happened. LastUpdate only becomes the fresh,
+		// post-restart outcome after a few polls.
+		outcome := baseline
+		if calls > 2 {
+			outcome = fresh
+		}
+		body, _ := json.Marshal(Status{Ready: true, Version: "v2", ActiveRelease: "v2", LastUpdate: outcome})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", "v2", baseline, 10*time.Millisecond, 2*time.Second)
+	if err != nil {
+		t.Fatalf("AwaitRestart() error = %v", err)
+	}
+	if status.LastUpdate == nil || status.LastUpdate.Message != fresh.Message {
+		t.Fatalf("status.LastUpdate = %#v, want the fresh rollback outcome, not a premature success off ActiveRelease alone", status.LastUpdate)
+	}
+	if calls < 3 {
+		t.Errorf("calls = %d, want AwaitRestart to have kept polling instead of returning at the first ActiveRelease == want", calls)
+	}
+}
+
+// TestAwaitRestartStillShortCircuitsOnActiveReleaseForADifferentVersion pins
+// that the fix above does not regress the ordinary case: when the pushed
+// version genuinely differs from what was running before, ActiveRelease
+// reaching want is still sufficient on its own, without waiting for a
+// LastUpdate outcome at all.
+func TestAwaitRestartStillShortCircuitsOnActiveReleaseForADifferentVersion(t *testing.T) {
+	var calls int
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		calls++
+		active := "v1"
+		if calls > 1 {
+			active = "v2"
+		}
+		// No LastUpdate at all: this must still succeed on ActiveRelease alone.
+		body, _ := json.Marshal(Status{Ready: true, Version: active, ActiveRelease: active})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", "v1", nil, 10*time.Millisecond, 2*time.Second)
+	if err != nil {
+		t.Fatalf("AwaitRestart() error = %v", err)
+	}
+	if status.ActiveRelease != "v2" {
+		t.Fatalf("status.ActiveRelease = %q, want v2", status.ActiveRelease)
 	}
 }
 
@@ -511,7 +586,7 @@ func TestAwaitRestartTimesOutClearly(t *testing.T) {
 	})
 	defer srv.Close()
 
-	_, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 100*time.Millisecond)
+	_, err := srv.client.AwaitRestart(context.Background(), "v2", "v1", nil, 10*time.Millisecond, 100*time.Millisecond)
 	if err == nil {
 		t.Fatal("AwaitRestart() error = nil, want a timeout")
 	}
@@ -537,7 +612,7 @@ func TestAwaitRestartReturnsPromptlyWhenUnpaired(t *testing.T) {
 	defer srv.Close()
 
 	start := time.Now()
-	_, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 5*time.Second)
+	_, err := srv.client.AwaitRestart(context.Background(), "v2", "v1", nil, 10*time.Millisecond, 5*time.Second)
 	elapsed := time.Since(start)
 
 	if err == nil {
