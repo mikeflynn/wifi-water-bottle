@@ -216,6 +216,40 @@ func updateOutcomeError(outcome *controlplane.UpdateOutcome) error {
 	return nil
 }
 
+// resolveUpdateSource decides what bytes `control update` pushes, and is the
+// entire build-vs-read decision for --binary: read the named file when set,
+// otherwise cross-compile from source. This is split out from runControl's
+// "update" case specifically so it can be tested on its own, without ever
+// reaching dialControlPlane — it never touches the network or the OS
+// keyring, so it's safe to exercise directly against a real (but harmless,
+// unpushed) file on disk.
+//
+// --binary's version is synthesized (not derived from git) because there is
+// no checkout requirement for this path at all — the whole point is to push
+// an arbitrary pre-built or deliberately broken artifact, through the exact
+// same confirmation and push path as a normal build (no new trust surface).
+func resolveUpdateSource(binaryPath string, out io.Writer) (version string, payload []byte, err error) {
+	if binaryPath != "" {
+		payload, err = os.ReadFile(binaryPath)
+		if err != nil {
+			return "", nil, fmt.Errorf("read --binary: %w", err)
+		}
+		version = "manual-" + time.Now().UTC().Format("20060102T150405Z")
+		fmt.Fprintf(out, "Pushing pre-built binary %s as version %s (%d bytes)\n", binaryPath, version, len(payload))
+		return version, payload, nil
+	}
+	root, err := findRepoRoot()
+	if err != nil {
+		return "", nil, err
+	}
+	version, payload, err = release.Build(context.Background(), root)
+	if err != nil {
+		return "", nil, err
+	}
+	fmt.Fprintf(out, "Built %s (%d bytes)\n", version, len(payload))
+	return version, payload, nil
+}
+
 func dialControlPlane(ctx context.Context) (*controlplane.Client, error) {
 	credentials, err := (controlplane.KeyringStore{}).Load(ctx)
 	if err != nil {
@@ -360,32 +394,9 @@ func runControl(args []string, out, errOut io.Writer) error {
 		if !*confirm {
 			return errors.New("update requires --confirm")
 		}
-		var version string
-		var payload []byte
-		var err error
-		if *binaryPath != "" {
-			// --binary goes through exactly the same confirmation and push
-			// path as a normal build: no new trust surface, just a different
-			// source for the bytes. version is synthesized (not derived from
-			// git) because there is no checkout requirement for this path at
-			// all — the whole point is to push an arbitrary pre-built or
-			// deliberately broken artifact.
-			payload, err = os.ReadFile(*binaryPath)
-			if err != nil {
-				return fmt.Errorf("read --binary: %w", err)
-			}
-			version = "manual-" + time.Now().UTC().Format("20060102T150405Z")
-			fmt.Fprintf(out, "Pushing pre-built binary %s as version %s (%d bytes)\n", *binaryPath, version, len(payload))
-		} else {
-			root, rootErr := findRepoRoot()
-			if rootErr != nil {
-				return rootErr
-			}
-			version, payload, err = release.Build(context.Background(), root)
-			if err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "Built %s (%d bytes)\n", version, len(payload))
+		version, payload, err := resolveUpdateSource(*binaryPath, out)
+		if err != nil {
+			return err
 		}
 		client, err := dialControlPlane(context.Background())
 		if err != nil {
@@ -406,7 +417,7 @@ func runControl(args []string, out, errOut io.Writer) error {
 		// activate the release, not a failure — AwaitRestart treats it that
 		// way and keeps polling.
 		fmt.Fprintf(out, "Pushed %s; waiting for the Pi to restart...\n", version)
-		status, err := client.AwaitRestart(context.Background(), version, baselineStatus.LastUpdate, 2*time.Second, 120*time.Second)
+		status, err := client.AwaitRestart(context.Background(), version, baselineStatus.ActiveRelease, baselineStatus.LastUpdate, 2*time.Second, 120*time.Second)
 		if err != nil {
 			return err
 		}

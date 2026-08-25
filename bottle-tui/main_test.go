@@ -96,45 +96,60 @@ func TestControlUpdateRequiresConfirmBeforeTouchingNetwork(t *testing.T) {
 	}
 }
 
-// TestControlUpdateWithBinaryFlagSkipsBuildingFromSource pins the
+// TestResolveUpdateSourceWithBinaryFlagReadsTheFileAndSkipsBuilding pins the
 // failure-injection / pre-built-artifact affordance: --binary must read an
-// existing file and push it instead of shelling out to `go build`, so it
-// must not require a bottle-agent checkout above the working directory at
-// all. Run from an isolated directory with no bottle-agent sibling: if the
-// command still tried to build, it would fail with "could not locate the
-// repo checkout"; instead it must get past that (and fail later, at the
-// no-paired-profile credential lookup, since this test has none).
-func TestControlUpdateWithBinaryFlagSkipsBuildingFromSource(t *testing.T) {
-	isolated := t.TempDir()
-	orig, err := os.Getwd()
+// existing file and return it as-is, without shelling out to `go build` or
+// requiring a bottle-agent checkout anywhere. This exercises
+// resolveUpdateSource directly rather than going through run() — the update
+// command as a whole dials the real control plane (real OS-keyring
+// credentials, the fixed Pi address) after this decision is made, and a unit
+// test must never risk touching the owner's real, possibly-cabled-up rig.
+// resolveUpdateSource itself only reads a local file; it never touches the
+// network, so it's safe to call directly with a real (harmless, unpushed)
+// file on disk.
+func TestResolveUpdateSourceWithBinaryFlagReadsTheFileAndSkipsBuilding(t *testing.T) {
+	binaryPath := filepath.Join(t.TempDir(), "broken-agent")
+	content := []byte("not a real binary")
+	if err := os.WriteFile(binaryPath, content, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	version, payload, err := resolveUpdateSource(binaryPath, &out)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("resolveUpdateSource() error = %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chdir(orig) })
-	if err := os.Chdir(isolated); err != nil {
-		t.Fatal(err)
+	if !bytes.Equal(payload, content) {
+		t.Errorf("payload = %q, want the file's exact bytes %q", payload, content)
 	}
-	binaryPath := filepath.Join(isolated, "broken-agent")
-	if err := os.WriteFile(binaryPath, []byte("not a real binary"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	var out, errOut bytes.Buffer
-	err = run([]string{"control", "update", "--confirm", "--binary", binaryPath}, strings.NewReader(""), &out, &errOut)
-
-	if err == nil {
-		t.Fatal("expected an error dialing the control plane (no paired profile in this test environment)")
-	}
-	if strings.Contains(err.Error(), "could not locate the repo checkout") {
-		t.Fatalf("error = %v, want it to skip findRepoRoot/release.Build entirely when --binary is given", err)
+	if !strings.HasPrefix(version, "manual-") {
+		t.Errorf("version = %q, want a synthesized manual- version (no git/checkout involved)", version)
 	}
 	if !strings.Contains(out.String(), "broken-agent") {
 		t.Errorf("output = %q, want it to name the pushed binary path", out.String())
 	}
 }
 
-// TestControlUpdateWithBinaryFlagRequiresTheFileToExist pins that a missing
-// --binary path fails clearly, before any network activity.
+// TestResolveUpdateSourceWithBinaryFlagRequiresTheFileToExist pins that a
+// missing --binary path fails clearly. Also exercised through run() below,
+// which is safe here specifically because the read fails before run() ever
+// reaches dialControlPlane.
+func TestResolveUpdateSourceWithBinaryFlagRequiresTheFileToExist(t *testing.T) {
+	var out bytes.Buffer
+	_, _, err := resolveUpdateSource(filepath.Join(t.TempDir(), "absent"), &out)
+	if err == nil || !strings.Contains(err.Error(), "--binary") {
+		t.Fatalf("error = %v, want a clear --binary read error", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("output = %q, want nothing written before the file is read", out.String())
+	}
+}
+
+// TestControlUpdateWithBinaryFlagRequiresTheFileToExist re-covers the same
+// case through the full run() CLI path. This is safe to run through run()
+// (unlike a real --binary push) precisely because os.ReadFile fails and
+// returns before runControl's "update" case ever reaches dialControlPlane —
+// no network call, no OS keyring lookup, no confirmed push.
 func TestControlUpdateWithBinaryFlagRequiresTheFileToExist(t *testing.T) {
 	var out, errOut bytes.Buffer
 	err := run([]string{"control", "update", "--confirm", "--binary", filepath.Join(t.TempDir(), "absent")}, strings.NewReader(""), &out, &errOut)
