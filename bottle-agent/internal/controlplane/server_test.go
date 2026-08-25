@@ -581,23 +581,41 @@ func TestAgentPushRequiresConfirmation(t *testing.T) {
 	}
 }
 
+// agentPushRequest writes an agent_push request the same way a real client
+// must: json.Marshal followed by a raw Write, with no trailing newline. The
+// protocol does not require the client to wait for the ack before writing
+// the binary (see TestAgentPushToleratesAPipelinedPayloadStartingWith0x0A),
+// so nothing about the request framing may leave a stray delimiter byte
+// sitting in front of whatever the client writes next.
+func agentPushRequest(t *testing.T, conn net.Conn, id, version string, sizeBytes int, sha256Hex string, confirm bool) {
+	t.Helper()
+	payload, _ := json.Marshal(map[string]any{"version": version, "size_bytes": sizeBytes, "sha256": sha256Hex})
+	req, err := json.Marshal(wireMessage{Type: "request", Version: protocolVersion, ID: id,
+		Op: "agent_push", Confirm: confirm, Payload: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(req); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAgentPushStreamsThePayloadToTheHandler pins the full happy path: the
 // ack before the raw handoff must carry no trailing newline (or the first
 // byte of the binary would be swallowed as if it were JSON whitespace — see
 // the tunnel op's own test for why that matters), and the decoder's buffered
 // bytes must be recovered via io.MultiReader before reading the rest of the
-// binary off the connection, exactly like capture_fetch's receive side.
+// binary off the connection, exactly like capture_fetch's receive side. The
+// request itself is also written with no trailing newline (see
+// agentPushRequest) since the protocol never guarantees the client waits for
+// the ack before writing its payload.
 func TestAgentPushStreamsThePayloadToTheHandler(t *testing.T) {
 	binary := []byte("agent binary bytes")
 	handler := &fakeHandler{}
 	client, cleanup := newTestConnection(t, handler, nil)
 	defer cleanup()
 
-	payload, _ := json.Marshal(map[string]any{"version": "v2", "size_bytes": len(binary), "sha256": digestOf(binary)})
-	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "push-3",
-		Op: "agent_push", Confirm: true, Payload: payload}); err != nil {
-		t.Fatal(err)
-	}
+	agentPushRequest(t, client.conn, "push-3", "v2", len(binary), digestOf(binary), true)
 	var ack wireMessage
 	if err := client.dec.Decode(&ack); err != nil || !ack.OK {
 		t.Fatalf("ack = %#v, err = %v", ack, err)
@@ -615,5 +633,53 @@ func TestAgentPushStreamsThePayloadToTheHandler(t *testing.T) {
 	}
 	if string(handler.pushedPayload) != string(binary) || handler.pushedVersion != "v2" {
 		t.Errorf("handler received %q for version %q", handler.pushedPayload, handler.pushedVersion)
+	}
+}
+
+// TestAgentPushToleratesAPipelinedPayloadStartingWith0x0A is the reviewer's
+// regression case for the critical bug in the first version of this op: the
+// request (written with no trailing newline, matching the tunnel op's own
+// client) is followed immediately, in the same Write call, by a payload
+// whose first byte is 0x0A — indistinguishable from JSON whitespace to
+// anything that trims leading whitespace off the raw stream. A correct
+// implementation must never do that: dec.Buffered() plus the connection are
+// simply concatenated, with no trimming, exactly like the tunnel handoff
+// (server.go's "tunnel" case) does. Getting this wrong doesn't just corrupt
+// the transfer — ReceiveBlob then blocks forever on a byte that was already
+// consumed and discarded, hanging the connection and its goroutine with no
+// read deadline to save it; a client that never gets a response is the
+// signal this test would catch either way.
+func TestAgentPushToleratesAPipelinedPayloadStartingWith0x0A(t *testing.T) {
+	binary := []byte{0x0A, 'r', 'e', 's', 't', ' ', 'o', 'f', ' ', 'b', 'i', 'n', 'a', 'r', 'y'}
+	handler := &fakeHandler{}
+	client, cleanup := newTestConnection(t, handler, nil)
+	defer cleanup()
+
+	payload, _ := json.Marshal(map[string]any{"version": "v3", "size_bytes": len(binary), "sha256": digestOf(binary)})
+	req, err := json.Marshal(wireMessage{Type: "request", Version: protocolVersion, ID: "push-4",
+		Op: "agent_push", Confirm: true, Payload: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One Write call for request-then-payload: exactly what proves the
+	// pipelined case, since separate Write calls could still (by luck of
+	// TCP segmentation) land in separate reads on the server side.
+	if _, err := client.conn.Write(append(req, binary...)); err != nil {
+		t.Fatal(err)
+	}
+
+	var ack wireMessage
+	if err := client.dec.Decode(&ack); err != nil || !ack.OK {
+		t.Fatalf("ack = %#v, err = %v", ack, err)
+	}
+	var final wireMessage
+	if err := client.dec.Decode(&final); err != nil {
+		t.Fatalf("decode final response: %v", err)
+	}
+	if !final.OK {
+		t.Fatalf("final = %#v (expected the 0x0A-leading payload to survive intact)", final)
+	}
+	if string(handler.pushedPayload) != string(binary) {
+		t.Errorf("handler received %q, want %q (leading 0x0A byte must not be trimmed)", handler.pushedPayload, binary)
 	}
 }

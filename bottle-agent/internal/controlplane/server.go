@@ -336,6 +336,16 @@ func (s *Server) handle(conn net.Conn) {
 			return
 		}
 		if req.Op == "agent_push" {
+			// Trust model: pairing (the mTLS client cert allowlist) plus
+			// confirm:true is the entire trust root here, exactly as for
+			// every other confirm-gated op. header.SHA256 guards the
+			// transfer against corruption/truncation, not the source — an
+			// attacker able to reach this op also supplies the digest that
+			// is checked against it. This is deliberately weaker than the
+			// signed-manifest path (lifecycle.Updater.Run refuses to run
+			// without a ManifestVerifier; ApplyPushed has no equivalent),
+			// which is judged acceptable for a paired laptop but is a
+			// decision, not an oversight.
 			var header BlobHeader
 			if err := json.Unmarshal(req.Payload, &header); err != nil {
 				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "decode push header"})
@@ -369,19 +379,17 @@ func (s *Server) handle(conn net.Conn) {
 			// The decoder buffers ahead, so the first bytes of the binary may
 			// already be sitting in its own buffer rather than still on the
 			// connection — recovered the same way capture_fetch's receiving
-			// side (and the tunnel handoff) has to. dec.Buffered() at this
-			// exact point can *only* hold the request frame's own trailing
-			// delimiter (a single '\n' from the client's json.Encoder.Encode)
-			// — the client is still blocked reading our ack and cannot have
-			// written any binary yet — so any purely-whitespace prefix here
-			// is that delimiter, not payload, and is trimmed. This is not
-			// the "skip leading whitespace of the binary" mistake: it is
-			// bounded to this one decoder snapshot, taken before a single
-			// payload byte could exist on the wire.
-			residue, _ := io.ReadAll(dec.Buffered())
-			residue = bytes.TrimLeft(residue, " \t\r\n")
+			// side (and the tunnel handoff) has to. Nothing here may assume
+			// the client waited for the ack before writing the binary (it
+			// isn't required to, and the tunnel case two ops above makes
+			// the same assumption this one does): dec.Buffered() and the
+			// binary can arrive pipelined in a single read, so this is a
+			// bare concatenation with no trimming — a real payload's first
+			// byte can legitimately be 0x0A, and stripping it would corrupt
+			// the transfer and then hang ReceiveBlob waiting on a byte that
+			// already went by.
 			var body bytes.Buffer
-			source := io.MultiReader(bytes.NewReader(residue), stream)
+			source := io.MultiReader(dec.Buffered(), stream)
 			if err := ReceiveBlob(source, header.SizeBytes, header.SHA256, &body); err != nil {
 				_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: err.Error()})
 				return
@@ -456,16 +464,19 @@ func (s *Server) dispatch(ctx context.Context, enc *safeEncoder, req wireMessage
 }
 
 // maxCaptureBytes caps how large a capture hashedCapture will read into
-// memory in one go, so a huge .wiglecsv can't OOM the Pi. 256 MiB matches the
-// declared-size cap the design doc specifies for the (not yet implemented)
-// release-push direction, kept consistent here rather than picked fresh.
+// memory in one go, so a huge .wiglecsv can't OOM the Pi. 256 MiB was
+// originally picked to match the release-push direction's cap; that
+// direction now has its own, smaller maxPushBytes (see below), so this is
+// just the capture-side limit on its own merits.
 const maxCaptureBytes = 256 << 20
 
 // maxPushBytes caps how large a pushed release binary the server will accept
 // over agent_push. It is refused before any bytes are read (the declared
-// size in the header, not the actual transfer, is what's checked), matching
-// the 256 MiB cap the design doc specifies for the release-push direction.
-const maxPushBytes = 256 << 20
+// size in the header, not the actual transfer, is what's checked). 64 MiB
+// comfortably covers a Go agent binary (~15 MB) with headroom, while staying
+// well short of 256 MiB, which is buffered wholly in RAM and then doubled
+// again during staging — heavy for a Pi.
+const maxPushBytes = 64 << 20
 
 // hashedCapture reads a capture into memory so its digest can be sent in the
 // header before the bytes. The caller has already refused anything over

@@ -97,26 +97,40 @@ func TestProvisionRejectsMalformedPayload(t *testing.T) {
 	}
 }
 
-func TestUpdateIsNotYetImplemented(t *testing.T) {
+// TestUpdateAlwaysRejectsAndConfirmationIsCheckedFirst pins that the
+// typed-JSON (version, channel) Update path never succeeds — updates only
+// arrive via agent_push now — and that an unconfirmed call is rejected on
+// that basis before Update ever looks at whether it would otherwise proceed.
+func TestUpdateAlwaysRejectsAndConfirmationIsCheckedFirst(t *testing.T) {
 	h, _, _ := newHandler()
 	if _, err := h.Update(context.Background(), nil, true); err == nil {
-		t.Fatalf("expected update to report not implemented")
+		t.Fatalf("expected Update to always reject; it is no longer a valid entry point for an update")
 	}
-	if _, err := h.Update(context.Background(), nil, false); err == nil {
+	_, err := h.Update(context.Background(), nil, false)
+	if err == nil {
 		t.Fatalf("expected confirmation-required error to take precedence")
+	}
+	if !strings.Contains(err.Error(), "confirmation") {
+		t.Fatalf("expected the unconfirmed-call error to mention confirmation, got: %v", err)
 	}
 }
 
-// TestUpdateIsNoLongerAStub pins that the old "update channel resolution is
-// not implemented yet" stub text is gone: PushRelease is now the real entry
-// point for a pushed release, and Update (the typed-JSON channel/version
-// path) should point callers at it instead of claiming to be unimplemented.
-func TestUpdateIsNoLongerAStub(t *testing.T) {
+// TestUpdateDirectsCallersToAgentPush pins the actual replacement text: the
+// old "update channel resolution is not implemented yet" stub message is
+// gone, and Update's error concretely names agent_push as where updates now
+// go, rather than just failing to contain the word "implemented".
+func TestUpdateDirectsCallersToAgentPush(t *testing.T) {
 	h, _, _ := newHandler()
 
-	_, err := h.PushRelease(context.Background(), "v2", "deadbeef", []byte("binary"))
-	if err != nil && strings.Contains(err.Error(), "not implemented") {
-		t.Fatalf("PushRelease still reports the old stub error: %v", err)
+	_, err := h.Update(context.Background(), nil, true)
+	if err == nil {
+		t.Fatal("expected Update to reject")
+	}
+	if !strings.Contains(err.Error(), "agent_push") {
+		t.Fatalf("expected Update's error to name agent_push, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("Update still reports the old stub error: %v", err)
 	}
 }
 

@@ -172,15 +172,14 @@ func startService(p paths) (*controlplane.Server, error) {
 		return version, h.ActiveRelease(), nil
 	})
 
-	// A pending marker from an update applied on the previous boot is
-	// resolved here, before the control plane starts serving: a rolled-back
-	// or abandoned update is a normal, reportable outcome, not a reason to
-	// refuse to start the service.
-	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 60*time.Second)
-	if pending, err := verifier.VerifyPending(); err != nil {
-		fmt.Fprintf(os.Stderr, "pending release %s: %v\n", pending.Version, err)
-	}
-
+	// The control plane binds and starts serving (in its own goroutine)
+	// before the pending-release verifier runs below: it is the operator's
+	// only remote channel into the Pi, and a Pi mid-failed-update — the
+	// verifier's rollback path SIGTERMs the process — is exactly when that
+	// channel matters most. Blocking the bind on a health check that can
+	// itself take up to a minute (or never return, on the process being
+	// killed out from under it) would leave the operator locked out during
+	// the one moment they most need in.
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {
 		return nil, fmt.Errorf("start control plane: %w", err)
@@ -192,6 +191,17 @@ func startService(p paths) (*controlplane.Server, error) {
 		return nil, fmt.Errorf("start Kismet tunnel relay: %w", err)
 	}
 	server.SetKismetTunnel(relay)
+
+	// A pending marker from an update applied on the previous boot is
+	// resolved now that the control plane is already reachable: a
+	// rolled-back or abandoned update is a normal, reportable outcome, not
+	// a reason to refuse to start the service. Run synchronously (not in a
+	// goroutine) so the startup log order still tells the operator what
+	// happened, in order, before runService's own "listening at" message.
+	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 60*time.Second)
+	if pending, err := verifier.VerifyPending(); err != nil {
+		fmt.Fprintf(os.Stderr, "pending release %s: %v\n", pending.Version, err)
+	}
 
 	return server, nil
 }
