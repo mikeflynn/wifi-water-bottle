@@ -277,7 +277,9 @@ go run . control captures list
 go run . control captures fetch --name Kismet-20260822-14-02-11-1.wiglecsv
 ```
 
-Provisioning and updates require a stable request ID; re-running one that already succeeded returns the original job and executes nothing a second time.
+Provisioning and updates require a stable request ID; re-running one that already succeeded returns the original job and executes nothing a second time — unless the bytes actually changed (see "Pushing an update" below), in which case it re-applies rather than silently reporting stale success.
+
+`control update` also accepts `--binary <path>` to push an existing built file instead of building from source, going through the exact same `--confirm`, mTLS pairing, and push path as a normal update. It exists for failure-injection and pre-built-artifact testing — see `docs/pi-provision-update-test.md`.
 
 ## The Kismet tunnel
 
@@ -312,10 +314,11 @@ go run . control update --confirm
 
 or press `b` on the Update screen to build, then `enter` to confirm and push (retyping the version, like provision). What happens:
 
-1. **Build.** The agent is cross-compiled for `linux/arm64` with the version stamped from `git describe --tags --always --dirty` — a dirty checkout ships as dirty, visibly, rather than silently.
-2. **Push.** The binary crosses the same authenticated mTLS connection as everything else, capped at 64 MiB. The Pi checks a SHA-256 sent alongside it for transfer integrity, stages the release under `/opt/bottle-agent/releases/<version>/`, and activates it: writes a pending-release marker, flips the `current` symlink, and restarts.
-3. **The connection drops. That's expected — it's the restart, not a failure.** `bottle-tui` polls `Status` until the agent reports back.
-4. **Boot verification.** The restart kills the very process that would otherwise health-check the new release, so the check runs at the *next* start instead: the agent reads the pending marker, health-checks itself, and either clears the marker and keeps the release, or reactivates the previous release and records `UPDATE_ROLLED_BACK`. Either way `bottle-tui` reports the outcome plainly, and a rollback exits non-zero.
+1. **Build.** The agent is cross-compiled for `linux/arm64` with the version stamped from `git describe --tags --always --dirty` — a dirty checkout ships as dirty, visibly, rather than silently. Because that stamp is identical across rebuilds of the same dirty tree, the Pi tracks the pushed digest, not just the version string: pushing again after further local edits re-applies instead of silently returning the earlier push's cached success.
+2. **Push.** The binary crosses the same authenticated mTLS connection as everything else, capped at 64 MiB. The Pi checks a SHA-256 sent alongside it for transfer integrity and stages the release under `/opt/bottle-agent/releases/<version>/`.
+3. **Smoke check.** Before anything commits to the new release, the Pi runs the staged binary itself (`<release> version`, must exit 0). This is what stands between a corrupt or wrong-architecture binary and a bricked Pi: boot verification (step 5) only runs *inside* the new agent process, so a binary that can't even exec would otherwise leave no verifier and no rollback path. A binary that fails this check is rejected immediately — no marker, no symlink flip, no restart, previous release untouched.
+4. **Activate.** The Pi writes a pending-release marker, flips the `current` symlink, and restarts. The connection drops here — **that's expected, it's the restart, not a failure** — and `bottle-tui` polls `Status` until the agent reports back.
+5. **Boot verification.** The restart kills the very process that would otherwise health-check the new release, so the check runs at the *next* start instead: the agent reads the pending marker, health-checks itself, and either clears the marker and keeps the release, or reactivates the previous release and records `UPDATE_ROLLED_BACK`. Either way `bottle-tui` reports the outcome plainly, and a rollback exits non-zero.
 
 `/usr/local/bin/bottle-agent` keeps pointing into `current` through all of this, which matters beyond convenience: the provisioning lifecycle shells out to `bottle-agent configure` by name through `PATH`, so that symlink resolving correctly is what makes provisioning still work after an update.
 

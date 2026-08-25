@@ -353,21 +353,40 @@ func runControl(args []string, out, errOut io.Writer) error {
 		fs := flag.NewFlagSet("update", flag.ContinueOnError)
 		fs.SetOutput(errOut)
 		confirm := fs.Bool("confirm", false, "confirm update")
+		binaryPath := fs.String("binary", "", "push this pre-built binary instead of building from source (failure-injection / pre-built-artifact testing; see docs/pi-provision-update-test.md)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if !*confirm {
 			return errors.New("update requires --confirm")
 		}
-		root, err := findRepoRoot()
-		if err != nil {
-			return err
+		var version string
+		var payload []byte
+		var err error
+		if *binaryPath != "" {
+			// --binary goes through exactly the same confirmation and push
+			// path as a normal build: no new trust surface, just a different
+			// source for the bytes. version is synthesized (not derived from
+			// git) because there is no checkout requirement for this path at
+			// all — the whole point is to push an arbitrary pre-built or
+			// deliberately broken artifact.
+			payload, err = os.ReadFile(*binaryPath)
+			if err != nil {
+				return fmt.Errorf("read --binary: %w", err)
+			}
+			version = "manual-" + time.Now().UTC().Format("20060102T150405Z")
+			fmt.Fprintf(out, "Pushing pre-built binary %s as version %s (%d bytes)\n", *binaryPath, version, len(payload))
+		} else {
+			root, rootErr := findRepoRoot()
+			if rootErr != nil {
+				return rootErr
+			}
+			version, payload, err = release.Build(context.Background(), root)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Built %s (%d bytes)\n", version, len(payload))
 		}
-		version, payload, err := release.Build(context.Background(), root)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Built %s (%d bytes)\n", version, len(payload))
 		client, err := dialControlPlane(context.Background())
 		if err != nil {
 			return err

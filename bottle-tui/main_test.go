@@ -96,6 +96,56 @@ func TestControlUpdateRequiresConfirmBeforeTouchingNetwork(t *testing.T) {
 	}
 }
 
+// TestControlUpdateWithBinaryFlagSkipsBuildingFromSource pins the
+// failure-injection / pre-built-artifact affordance: --binary must read an
+// existing file and push it instead of shelling out to `go build`, so it
+// must not require a bottle-agent checkout above the working directory at
+// all. Run from an isolated directory with no bottle-agent sibling: if the
+// command still tried to build, it would fail with "could not locate the
+// repo checkout"; instead it must get past that (and fail later, at the
+// no-paired-profile credential lookup, since this test has none).
+func TestControlUpdateWithBinaryFlagSkipsBuildingFromSource(t *testing.T) {
+	isolated := t.TempDir()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(orig) })
+	if err := os.Chdir(isolated); err != nil {
+		t.Fatal(err)
+	}
+	binaryPath := filepath.Join(isolated, "broken-agent")
+	if err := os.WriteFile(binaryPath, []byte("not a real binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	err = run([]string{"control", "update", "--confirm", "--binary", binaryPath}, strings.NewReader(""), &out, &errOut)
+
+	if err == nil {
+		t.Fatal("expected an error dialing the control plane (no paired profile in this test environment)")
+	}
+	if strings.Contains(err.Error(), "could not locate the repo checkout") {
+		t.Fatalf("error = %v, want it to skip findRepoRoot/release.Build entirely when --binary is given", err)
+	}
+	if !strings.Contains(out.String(), "broken-agent") {
+		t.Errorf("output = %q, want it to name the pushed binary path", out.String())
+	}
+}
+
+// TestControlUpdateWithBinaryFlagRequiresTheFileToExist pins that a missing
+// --binary path fails clearly, before any network activity.
+func TestControlUpdateWithBinaryFlagRequiresTheFileToExist(t *testing.T) {
+	var out, errOut bytes.Buffer
+	err := run([]string{"control", "update", "--confirm", "--binary", filepath.Join(t.TempDir(), "absent")}, strings.NewReader(""), &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--binary") {
+		t.Fatalf("error = %v, want a clear --binary read error", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("output = %q, want nothing written before the file is read", out.String())
+	}
+}
+
 // TestUpdateOutcomeErrorFlagsARollback pins the CLI's most important exit
 // code: a rollback must make `control update` fail, never look like an
 // ordinary successful completion.
