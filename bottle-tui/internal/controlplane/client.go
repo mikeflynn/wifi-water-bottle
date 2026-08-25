@@ -432,15 +432,17 @@ func sha256Hex(payload []byte) string {
 // AwaitRestart polls Status until the agent reaches a conclusive answer
 // about want, or timeout elapses. "Conclusive" is either of two shapes:
 // ActiveRelease == want (the release activated and is running), or
-// LastUpdate names want and reports a terminal state even though
-// ActiveRelease is something else — exactly what a rollback or a
-// never-activated update looks like, since the agent deliberately comes
-// back on the PREVIOUS release in both cases. Without the second condition,
-// AwaitRestart could never observe the case it exists to report: the
-// operator would wait out the entire timeout only to get a generic "did not
-// come back" error instead of the UPDATE_ROLLED_BACK message already
-// sitting in Status. See conclusiveOutcome for why matching on
-// LastUpdate.Version specifically (not just "LastUpdate is set") matters.
+// LastUpdate names want, reports a terminal state, and — critically — is
+// not just baseline sitting there unchanged from before this push started.
+// See conclusiveOutcome for why the baseline comparison exists and cannot
+// be replaced by timestamps.
+//
+// baseline is the Status.LastUpdate read by the caller immediately before
+// calling PushRelease (may be nil if there is no prior update at all). It
+// is a parameter, not something AwaitRestart dials for itself, so the
+// caller controls exactly when it is captured — it MUST be taken before
+// PushRelease, or it cannot do its job of excluding an outcome that was
+// already there before this push began.
 //
 // Activating a pushed release restarts the agent, so the connection dies
 // and every dial in between will fail or error out — that is expected
@@ -455,11 +457,11 @@ func sha256Hex(payload []byte) string {
 // does not busy-poll). If a class of error is ambiguous, err on treating it
 // as transient: guessing wrong that way only costs a slower error, whereas
 // guessing wrong the other way aborts a legitimate restart in progress.
-func (c *Client) AwaitRestart(ctx context.Context, want string, poll, timeout time.Duration) (Status, error) {
+func (c *Client) AwaitRestart(ctx context.Context, want string, baseline *UpdateOutcome, poll, timeout time.Duration) (Status, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		status, err := c.Status(ctx)
-		if err == nil && (status.ActiveRelease == want || conclusiveOutcome(status, want)) {
+		if err == nil && (status.ActiveRelease == want || conclusiveOutcome(status, want, baseline)) {
 			return status, nil
 		}
 		if err != nil && !isRestartTransient(err) {
@@ -477,24 +479,52 @@ func (c *Client) AwaitRestart(ctx context.Context, want string, poll, timeout ti
 }
 
 // conclusiveOutcome reports whether status.LastUpdate is already a terminal
-// verdict about want, even though the agent is not currently running it.
-// It matches on LastUpdate.Version, not merely on LastUpdate being non-nil:
-// a LastUpdate left over from an earlier, unrelated update names a
-// different version, and treating that stale outcome as this update's
-// answer would end the wait on the wrong result. State is checked against
-// the two terminal values the agent ever records (see
-// bottle-agent/internal/lifecycle.Succeeded/Failed) so an unrecognized or
-// future in-progress state is never mistaken for done.
-func conclusiveOutcome(status Status, want string) bool {
+// verdict about THIS push, even though the agent is not currently running
+// want (exactly what a rollback or a never-activated update looks like: the
+// agent deliberately comes back on the PREVIOUS release and records why).
+//
+// Matching on LastUpdate.Version alone is not enough. LastUpdate is
+// persisted on the Pi and is never cleared when a new push starts, and
+// `git describe --tags --always --dirty` — what release.Build uses to name
+// a version — is stable across rebuilds while the checkout has the same
+// uncommitted changes. So a real, easy-to-hit workflow is: push, it rolls
+// back, fix nothing yet, push again — the retry gets the identical version
+// string, and the very first poll after the retry can see the PREVIOUS
+// attempt's rollback outcome, before the new restart has even happened.
+// The same trap catches a stale "succeeded" outcome while ActiveRelease
+// still shows the old release.
+//
+// The fix is a baseline diff, not a timestamp: baseline is whatever
+// LastUpdate already existed right before this push began (nil if there
+// was none). An outcome only counts as conclusive if it names want, is
+// terminal, AND differs from baseline — comparing the whole struct, since
+// State or Message alone could coincidentally match while the other
+// differs. Timestamps were deliberately not used for this: a Raspberry Pi
+// has no battery-backed clock, so its clock can be arbitrarily wrong
+// relative to the laptop's, and any cross-device time comparison here would
+// be unreliable in exactly the flaky way this function exists to avoid.
+//
+// Known residual: if the retried push fails in EXACTLY the same way —
+// identical Version, State, and Message as baseline — this cannot tell the
+// new failure apart from the old one, and AwaitRestart falls through to a
+// generic timeout instead of reporting UPDATE_ROLLED_BACK promptly. That is
+// a degraded report (a slow, generic error) of a real failure, not a wrong
+// verdict (a false success) — strictly the safer failure mode of the two,
+// and not something to "fix" back toward matching on version alone, which
+// is exactly the false-positive this function exists to prevent.
+func conclusiveOutcome(status Status, want string, baseline *UpdateOutcome) bool {
 	if status.LastUpdate == nil || status.LastUpdate.Version != want {
 		return false
 	}
 	switch strings.ToLower(status.LastUpdate.State) {
 	case "succeeded", "failed":
-		return true
 	default:
 		return false
 	}
+	if baseline != nil && *status.LastUpdate == *baseline {
+		return false
+	}
+	return true
 }
 
 // isRestartTransient reports whether a Status error is the kind that can be

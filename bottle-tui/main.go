@@ -372,6 +372,14 @@ func runControl(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
+		// Baseline must be read before PushRelease: AwaitRestart uses it to
+		// tell this push's eventual outcome apart from one already sitting
+		// on the Pi from an earlier attempt (see conclusiveOutcome's doc
+		// comment in internal/controlplane/client.go).
+		baselineStatus, err := client.Status(context.Background())
+		if err != nil {
+			return err
+		}
 		if _, err := client.PushRelease(context.Background(), version, payload); err != nil {
 			return err
 		}
@@ -379,7 +387,7 @@ func runControl(args []string, out, errOut io.Writer) error {
 		// activate the release, not a failure — AwaitRestart treats it that
 		// way and keeps polling.
 		fmt.Fprintf(out, "Pushed %s; waiting for the Pi to restart...\n", version)
-		status, err := client.AwaitRestart(context.Background(), version, 2*time.Second, 120*time.Second)
+		status, err := client.AwaitRestart(context.Background(), version, baselineStatus.LastUpdate, 2*time.Second, 120*time.Second)
 		if err != nil {
 			return err
 		}

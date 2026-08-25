@@ -363,7 +363,7 @@ func TestAwaitRestartReturnsOnceTheVersionMatches(t *testing.T) {
 	})
 	defer srv.Close()
 
-	status, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 2*time.Second)
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 2*time.Second)
 	if err != nil {
 		t.Fatalf("AwaitRestart() error = %v", err)
 	}
@@ -400,7 +400,7 @@ func TestAwaitRestartReturnsPromptlyOnARollback(t *testing.T) {
 	defer srv.Close()
 
 	start := time.Now()
-	status, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 5*time.Second)
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 5*time.Second)
 	elapsed := time.Since(start)
 
 	if err != nil {
@@ -442,7 +442,7 @@ func TestAwaitRestartIgnoresAStaleLastUpdateForADifferentVersion(t *testing.T) {
 	})
 	defer srv.Close()
 
-	status, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 2*time.Second)
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 2*time.Second)
 	if err != nil {
 		t.Fatalf("AwaitRestart() error = %v", err)
 	}
@@ -451,6 +451,53 @@ func TestAwaitRestartIgnoresAStaleLastUpdateForADifferentVersion(t *testing.T) {
 	}
 	if calls < 3 {
 		t.Errorf("calls = %d, want AwaitRestart to have kept polling past the stale LastUpdate", calls)
+	}
+}
+
+// TestAwaitRestartIgnoresAStaleOutcomeFromASameVersionRetry pins the
+// baseline-diff fix: a same-version retry (a real workflow, since `git
+// describe --tags --always --dirty` is stable across rebuilds with the same
+// uncommitted changes) must not let the PREVIOUS attempt's outcome, still
+// sitting on the Pi, be mistaken for the verdict on the NEW push. The fake
+// Pi starts by reporting the baseline outcome unchanged (as it would be
+// immediately after the retry push, before the new restart happens) and
+// only switches to a genuinely new outcome for the same version after a
+// few polls.
+func TestAwaitRestartIgnoresAStaleOutcomeFromASameVersionRetry(t *testing.T) {
+	baseline := &UpdateOutcome{
+		Version: "v2",
+		State:   "failed",
+		Message: "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored",
+	}
+	fresh := &UpdateOutcome{
+		Version: "v2",
+		State:   "failed",
+		Message: "UPDATE_ROLLED_BACK: staged release failed health checks; prior release restored (retry)",
+	}
+	var calls int
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		calls++
+		outcome := baseline
+		if calls > 2 {
+			outcome = fresh
+		}
+		body, _ := json.Marshal(Status{Ready: true, Version: "v1", ActiveRelease: "v1", LastUpdate: outcome})
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: true, Payload: body})
+	})
+	defer srv.Close()
+
+	status, err := srv.client.AwaitRestart(context.Background(), "v2", baseline, 10*time.Millisecond, 2*time.Second)
+	if err != nil {
+		t.Fatalf("AwaitRestart() error = %v", err)
+	}
+	if status.LastUpdate == nil || status.LastUpdate.Message != fresh.Message {
+		t.Fatalf("status.LastUpdate = %#v, want the fresh retry outcome, not the stale baseline", status.LastUpdate)
+	}
+	if calls < 3 {
+		t.Errorf("calls = %d, want AwaitRestart to have kept polling past the outcome matching the baseline", calls)
 	}
 }
 
@@ -464,7 +511,7 @@ func TestAwaitRestartTimesOutClearly(t *testing.T) {
 	})
 	defer srv.Close()
 
-	_, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 100*time.Millisecond)
+	_, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 100*time.Millisecond)
 	if err == nil {
 		t.Fatal("AwaitRestart() error = nil, want a timeout")
 	}
@@ -490,7 +537,7 @@ func TestAwaitRestartReturnsPromptlyWhenUnpaired(t *testing.T) {
 	defer srv.Close()
 
 	start := time.Now()
-	_, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 5*time.Second)
+	_, err := srv.client.AwaitRestart(context.Background(), "v2", nil, 10*time.Millisecond, 5*time.Second)
 	elapsed := time.Since(start)
 
 	if err == nil {

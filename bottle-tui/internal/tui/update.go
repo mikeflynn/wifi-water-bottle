@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/release"
 )
 
@@ -80,7 +81,18 @@ type updatePushStartedMsg struct{}
 // it, which restarts the agent process and drops the connection — that is
 // expected, not an error, and is reported separately by updateVerifiedMsg
 // once the Pi comes back.
-type updatePushedMsg struct{ err error }
+//
+// baseline is the Status.LastUpdate read immediately before PushRelease was
+// called (nil if there was none). It has to travel through this message
+// rather than being re-read later: AwaitRestart needs it to tell this
+// push's eventual outcome apart from one already sitting on the Pi from an
+// earlier attempt — see conclusiveOutcome's doc comment in
+// controlplane/client.go for why that distinction matters and why it can't
+// be read after the fact.
+type updatePushedMsg struct {
+	baseline *controlplane.UpdateOutcome
+	err      error
+}
 
 // updateVerifiedMsg carries the result of waiting for the Pi to come back
 // after activating a pushed release: either the new version took over, or
@@ -139,20 +151,29 @@ func pushReleaseCmd(eng *engine, version string, payload []byte) tea.Cmd {
 		if client == nil {
 			return updatePushedMsg{err: errors.New("no paired profile loaded")}
 		}
+		// Read the baseline before PushRelease, not after: it has to reflect
+		// whatever LastUpdate already existed BEFORE this push started, so
+		// AwaitRestart can tell a genuinely new outcome apart from one this
+		// same push just walked in on (e.g. a same-version retry after a
+		// prior rollback — see conclusiveOutcome's doc comment).
+		baselineStatus, err := client.Status(eng.ctx)
+		if err != nil {
+			return updatePushedMsg{err: fmt.Errorf("read status before push: %w", err)}
+		}
 		if _, err := client.PushRelease(eng.ctx, version, payload); err != nil {
 			return updatePushedMsg{err: err}
 		}
-		return updatePushedMsg{}
+		return updatePushedMsg{baseline: baselineStatus.LastUpdate}
 	}
 }
 
-func awaitRestartCmd(eng *engine, version string) tea.Cmd {
+func awaitRestartCmd(eng *engine, version string, baseline *controlplane.UpdateOutcome) tea.Cmd {
 	return func() tea.Msg {
 		client := eng.clients.get()
 		if client == nil {
 			return updateVerifiedMsg{version: version, err: errors.New("no paired profile loaded")}
 		}
-		status, err := client.AwaitRestart(eng.ctx, version, 2*time.Second, 120*time.Second)
+		status, err := client.AwaitRestart(eng.ctx, version, baseline, 2*time.Second, 120*time.Second)
 		if err != nil {
 			return updateVerifiedMsg{version: version, err: err}
 		}
@@ -191,7 +212,7 @@ func (m updateModel) Update(msg tea.Msg) (updateModel, tea.Cmd) {
 			return m, nil
 		}
 		m.phase = updatePhaseAwaitingRestart
-		return m, tea.Batch(awaitRestartCmd(m.eng, m.version), m.spinner.Tick)
+		return m, tea.Batch(awaitRestartCmd(m.eng, m.version, msg.baseline), m.spinner.Tick)
 	case updateVerifiedMsg:
 		m.phase = updatePhaseVerified
 		m.version = msg.version
