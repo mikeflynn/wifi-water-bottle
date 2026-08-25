@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -183,6 +184,16 @@ func TestStageActivateActiveReleaseRoundTrip(t *testing.T) {
 	if info.Mode().Perm() != 0o755 {
 		t.Fatalf("staged binary mode = %v, want 0755", info.Mode().Perm())
 	}
+	// The release directory itself must agree with deploy/pi-bootstrap-remote.sh
+	// (which installs releases 0755) rather than the 0700 host.Stage used to
+	// create it with; the two disagreeing was a review finding.
+	dirInfo, err := os.Stat(filepath.Join(releasesDir, "v2"))
+	if err != nil {
+		t.Fatalf("stat release dir: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("release dir mode = %v, want 0755 (matches deploy/pi-bootstrap-remote.sh)", dirInfo.Mode().Perm())
+	}
 	if err := h.Activate("v2"); err != nil {
 		t.Fatalf("Activate() error = %v", err)
 	}
@@ -298,6 +309,58 @@ func TestStageFailedRestageLeavesLiveBinaryUntouched(t *testing.T) {
 	}
 	if string(got) != "live bytes" {
 		t.Fatalf("live binary was modified by a failed re-stage: got %q", got)
+	}
+}
+
+// writeScript writes an executable shell script at dest that exits with the
+// given code, echoing "version-ok" first so tests can also assert output is
+// captured (helpful for debugging real failures on a Pi).
+func writeScript(t *testing.T, dest string, exitCode int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\necho version-ok\nexit " + strconv.Itoa(exitCode) + "\n"
+	if err := os.WriteFile(dest, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifyStagedAcceptsABinaryThatExitsZero(t *testing.T) {
+	releasesDir := t.TempDir()
+	h := New(WithReleasesDir(releasesDir))
+	writeScript(t, filepath.Join(releasesDir, "v2", "bottle-agent"), 0)
+
+	if err := h.VerifyStaged("v2"); err != nil {
+		t.Fatalf("VerifyStaged() error = %v, want nil for a binary that exits 0", err)
+	}
+}
+
+func TestVerifyStagedRejectsABinaryThatExitsNonZero(t *testing.T) {
+	releasesDir := t.TempDir()
+	h := New(WithReleasesDir(releasesDir))
+	writeScript(t, filepath.Join(releasesDir, "v2", "bottle-agent"), 1)
+
+	if err := h.VerifyStaged("v2"); err == nil {
+		t.Fatal("VerifyStaged() error = nil, want an error for a binary that exits non-zero")
+	}
+}
+
+func TestVerifyStagedRejectsANonExecutableFile(t *testing.T) {
+	releasesDir := t.TempDir()
+	h := New(WithReleasesDir(releasesDir))
+	dest := filepath.Join(releasesDir, "v2", "bottle-agent")
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Truncated/garbage bytes with no execute bit and no valid header: this
+	// is what a truncated cross-compiled binary looks like on disk.
+	if err := os.WriteFile(dest, []byte{0x7f, 0x45, 0x4c, 0x46, 0x01}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.VerifyStaged("v2"); err == nil {
+		t.Fatal("VerifyStaged() error = nil, want an error for a non-executable/garbage file")
 	}
 }
 

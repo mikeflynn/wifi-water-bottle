@@ -547,7 +547,7 @@ func TestAgentPushRejectsAnOversizedDeclaration(t *testing.T) {
 	client, cleanup := newTestConnection(t, &fakeHandler{}, nil)
 	defer cleanup()
 
-	payload, _ := json.Marshal(map[string]any{"version": "v2", "size_bytes": (256 << 20) + 1, "sha256": strings.Repeat("a", 64)})
+	payload, _ := json.Marshal(map[string]any{"version": "v2", "size_bytes": maxPushBytes + 1, "sha256": strings.Repeat("a", 64)})
 	if err := client.enc.Encode(wireMessage{Type: "request", Version: protocolVersion, ID: "push-1",
 		Op: "agent_push", Confirm: true, Payload: payload}); err != nil {
 		t.Fatal(err)

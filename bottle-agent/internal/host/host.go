@@ -241,8 +241,11 @@ func (h *Host) Fetch(ctx context.Context, url string) ([]byte, error) {
 }
 
 func (h *Host) Stage(version string, payload []byte) error {
+	// 0755, not 0700: this must agree with deploy/pi-bootstrap-remote.sh
+	// (which installs releases 0755) and the spec, since /usr/local/bin's
+	// symlink chain and non-root readers walk through this directory.
 	dir := filepath.Join(h.releasesDir, version)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create release dir: %w", err)
 	}
 	// Matches the layout pi-bootstrap-remote.sh installs: the binary lives at
@@ -260,10 +263,28 @@ func (h *Host) Stage(version string, payload []byte) error {
 	// rename(2), so the swap is atomic and a failed write leaves whatever
 	// was staged before untouched.
 	tmp := dest + ".new"
-	if err := os.WriteFile(tmp, payload, 0o755); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
 		return fmt.Errorf("write staged release: %w", err)
 	}
-	// os.WriteFile applies perm & ^umask when creating the file, so an
+	if _, err := f.Write(payload); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write staged release: %w", err)
+	}
+	// fsync the content before the rename that makes it live: without this,
+	// a power cut right after Rename can leave "current" pointed at a
+	// directory entry whose data never actually reached disk.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("sync staged release: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close staged release: %w", err)
+	}
+	// os.OpenFile applies perm & ^umask when creating the file, so an
 	// operator umask could leave the binary non-executable. Chmod explicitly
 	// so the mode is exact regardless of umask, matching the deploy script's
 	// `install -m 0755`.
@@ -274,6 +295,33 @@ func (h *Host) Stage(version string, payload []byte) error {
 	if err := os.Rename(tmp, dest); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("activate staged release: %w", err)
+	}
+	// fsync the parent directory too, so the rename itself (the directory
+	// entry now pointing at the synced content) survives a power cut, not
+	// just a process crash.
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("sync release dir: %w", err)
+	}
+	defer dirFile.Close()
+	return dirFile.Sync()
+}
+
+// VerifyStaged smoke-runs a staged release's binary before it is ever
+// activated: `<dest> version` must exit 0 within a short timeout. This is
+// what stands between a corrupt or wrong-architecture push and a bricked
+// Pi — boot verification (Verifier) only runs inside the NEW agent process,
+// so if the staged binary can't even exec, there is no verifier and no
+// rollback: the control plane is gone and recovery needs the SD card. This
+// check runs strictly before the pending marker is written and the symlink
+// flipped, so a rejected binary leaves the active release untouched.
+func (h *Host) VerifyStaged(version string) error {
+	dest := filepath.Join(h.releasesDir, version, "bottle-agent")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, dest, "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("staged release %s failed to run (rejected before activation): %w: %s", version, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
