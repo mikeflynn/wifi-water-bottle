@@ -431,14 +431,26 @@ func sha256Hex(payload []byte) string {
 // AwaitRestart polls Status until ActiveRelease matches want, or timeout
 // elapses. Activating a pushed release restarts the agent, so the connection
 // dies and every dial in between will fail or error out — that is expected
-// mid-restart, not a failure, so only the timeout itself is ever returned as
-// an error. It does not busy-poll: each attempt is spaced by poll, the
-// interval the caller chose.
+// mid-restart and is swallowed rather than returned. But not every Status
+// error means "still restarting": isRestartTransient classifies out the ones
+// that cannot possibly resolve by waiting (see its doc comment), and those
+// are returned immediately, wrapped so the caller sees the real cause
+// instead of a generic timeout once the clock runs out. Cancellation via
+// ctx.Done() and a genuine timeout are the only other ways out, and both are
+// reported as errors — the timeout error names want so it is never a bare
+// "context deadline exceeded" (poll respects ctx already; this loop still
+// does not busy-poll). If a class of error is ambiguous, err on treating it
+// as transient: guessing wrong that way only costs a slower error, whereas
+// guessing wrong the other way aborts a legitimate restart in progress.
 func (c *Client) AwaitRestart(ctx context.Context, want string, poll, timeout time.Duration) (Status, error) {
 	deadline := time.Now().Add(timeout)
 	for {
-		if status, err := c.Status(ctx); err == nil && status.ActiveRelease == want {
+		status, err := c.Status(ctx)
+		if err == nil && status.ActiveRelease == want {
 			return status, nil
+		}
+		if err != nil && !isRestartTransient(err) {
+			return Status{}, fmt.Errorf("agent did not come back on version %s: %w", want, err)
 		}
 		if time.Now().After(deadline) {
 			return Status{}, fmt.Errorf("agent did not come back on version %s within %s", want, timeout)
@@ -449,6 +461,39 @@ func (c *Client) AwaitRestart(ctx context.Context, want string, poll, timeout ti
 		case <-time.After(poll):
 		}
 	}
+}
+
+// isRestartTransient reports whether a Status error is the kind that can be
+// expected to resolve simply by waiting out an in-progress agent restart —
+// dial refusals, connection resets, EOF, and individual poll timeouts, none
+// of which say anything about the request itself. It returns false for
+// errors that describe the request as invalid regardless of how long the
+// caller waits: ErrNotPaired (the laptop's pairing was revoked — no restart
+// changes that) and TLS/x509 verification failures (a bad or expired
+// certificate — the connection would keep failing verification forever).
+// Anything not explicitly recognised here is treated as transient: see
+// AwaitRestart's doc comment for why that is the safer direction to guess.
+func isRestartTransient(err error) bool {
+	if errors.Is(err, ErrNotPaired) {
+		return false
+	}
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return false
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthority) {
+		return false
+	}
+	var invalidCert x509.CertificateInvalidError
+	if errors.As(err, &invalidCert) {
+		return false
+	}
+	var hostnameErr x509.HostnameError
+	if errors.As(err, &hostnameErr) {
+		return false
+	}
+	return true
 }
 
 func NewMTLSOpener(c *Client) (tunnel.StreamOpener, error) {

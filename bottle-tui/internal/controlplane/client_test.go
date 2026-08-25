@@ -391,6 +391,84 @@ func TestAwaitRestartTimesOutClearly(t *testing.T) {
 	}
 }
 
+// TestAwaitRestartReturnsPromptlyWhenUnpaired pins down that a non-transient
+// Status error (here, the Pi rejecting the laptop as unpaired) short-circuits
+// the poll loop instead of being swallowed like a dial failure. The timeout
+// passed in is generous specifically so that "returned before it elapsed" is
+// a real, deterministic signal that the error was not swallowed — not a
+// wall-clock race, since a swallowed error would keep polling for the entire
+// 5s and this assertion only requires finishing well before that.
+func TestAwaitRestartReturnsPromptlyWhenUnpaired(t *testing.T) {
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "status" {
+			return
+		}
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "not_paired"})
+	})
+	defer srv.Close()
+
+	start := time.Now()
+	_, err := srv.client.AwaitRestart(context.Background(), "v2", 10*time.Millisecond, 5*time.Second)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("AwaitRestart() error = nil, want the unpaired rejection")
+	}
+	if !errors.Is(err, ErrNotPaired) {
+		t.Errorf("error = %v, want it to wrap ErrNotPaired", err)
+	}
+	if elapsed >= 5*time.Second {
+		t.Errorf("AwaitRestart() took %s, want it to return promptly instead of waiting out the timeout", elapsed)
+	}
+}
+
+// TestPushReleaseStopsAtTheAckWhenTheServerRefuses pins down that a refusal
+// at the ack (exactly what the real server sends for an oversized
+// declaration or a missing confirmation) makes PushRelease return that error
+// without ever writing the blob. The fixture records whatever bytes (if any)
+// arrive on the connection after it writes the refusal, so the assertion is
+// about observed behaviour — a client bug that streamed the binary into an
+// already-refusing connection would show up here — rather than merely the
+// presence of an error.
+func TestPushReleaseStopsAtTheAckWhenTheServerRefuses(t *testing.T) {
+	var afterRefusal []byte
+	readDone := make(chan struct{})
+	srv := startFakePi(t, func(req wireMessage, enc *json.Encoder, conn net.Conn) {
+		if req.Op != "agent_push" {
+			return
+		}
+		_ = enc.Encode(wireMessage{Type: "response", ID: req.ID, OK: false, Error: "declared release size is out of range"})
+		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		buf := make([]byte, 64)
+		n, _ := conn.Read(buf)
+		afterRefusal = buf[:n]
+		close(readDone)
+	})
+	defer srv.Close()
+
+	_, err := srv.client.PushRelease(context.Background(), "v2", []byte("agent binary"))
+	if err == nil {
+		t.Fatal("PushRelease() error = nil, want the server's refusal")
+	}
+	if !strings.Contains(err.Error(), "declared release size is out of range") {
+		t.Errorf("error = %v, want it to carry the server's refusal reason", err)
+	}
+
+	// Wait for the fixture's own read attempt to finish (it has a 200ms
+	// deadline either way) before inspecting afterRefusal, so this assertion
+	// reads memory the fixture goroutine is done writing rather than racing
+	// it — PushRelease returning is not proof the fixture's Read has
+	// returned too.
+	select {
+	case <-readDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fake Pi's post-refusal read never completed")
+	}
+	if len(afterRefusal) != 0 {
+		t.Errorf("Pi received %d bytes after refusing the push, want none", len(afterRefusal))
+	}
+}
+
 func mustMarshal(t *testing.T, v any) json.RawMessage {
 	t.Helper()
 	b, err := json.Marshal(v)
