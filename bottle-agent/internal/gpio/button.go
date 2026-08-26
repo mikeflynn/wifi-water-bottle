@@ -14,16 +14,19 @@ type Button struct {
 	hold   time.Duration
 	onHeld func()
 
-	// testAfterFire, if set, is invoked by the hold timer's callback before
-	// it attempts to acquire the button's lock. It exists only so tests can
-	// deterministically force the release-races-the-timer interleaving
-	// (see TestButtonReleaseRacingTimerFireDoesNotFireOnHeld) instead of
-	// relying on real-time races. Left nil in production.
-	testAfterFire func()
+	// afterFunc constructs the hold timer. Production uses time.AfterFunc
+	// directly (the default set by NewButton); tests substitute a fake that
+	// wraps the real callback with a controlled pause, so the exact
+	// release-races-the-timer interleaving (see
+	// TestButtonReleaseRacingTimerFireDoesNotFireOnHeld) can be forced
+	// deterministically. Unlike a test-only hook, this seam is on the real
+	// path: Run always calls b.afterFunc to arm the timer, never
+	// time.AfterFunc directly.
+	afterFunc func(d time.Duration, f func()) *time.Timer
 }
 
 func NewButton(line InputLine, hold time.Duration, onHeld func()) *Button {
-	return &Button{line: line, hold: hold, onHeld: onHeld}
+	return &Button{line: line, hold: hold, onHeld: onHeld, afterFunc: time.AfterFunc}
 }
 
 // Run blocks until ctx is done or the underlying line fails.
@@ -57,10 +60,7 @@ func (b *Button) Run(ctx context.Context) error {
 				return
 			}
 			held = true
-			timer = time.AfterFunc(b.hold, func() {
-				if b.testAfterFire != nil {
-					b.testAfterFire()
-				}
+			timer = b.afterFunc(b.hold, func() {
 				mu.Lock()
 				fire := held
 				mu.Unlock()

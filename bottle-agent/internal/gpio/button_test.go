@@ -58,12 +58,19 @@ func TestButtonIgnoresDuplicateActiveEdgeAfterFiring(t *testing.T) {
 
 // TestButtonReleaseRacingTimerFireDoesNotFireOnHeld is IMPORTANT finding 2:
 // if the release edge takes the button's mutex at the exact moment the hold
-// timer's AfterFunc has already started running (and is blocked acquiring
+// timer's callback has already started running (and is blocked acquiring
 // the same mutex), the original code let the callback proceed anyway,
 // running the shutdown action after the operator had, in fact, already let
-// go. This test forces that exact interleaving deterministically using the
-// package-private testAfterFire hook (set directly since this file is in
-// package gpio), rather than relying on real-time races.
+// go.
+//
+// This forces that exact interleaving deterministically via Button's real
+// afterFunc seam (the same one production uses to arm every hold timer,
+// just pointed at time.AfterFunc by default) rather than relying on
+// real-time races. The fake below wraps the real callback Run hands it —
+// the actual mu.Lock/held-check/onHeld logic under test is entirely
+// production code, unmodified — with a pause that lets the test land the
+// release edge first. Only the "when do we invoke the real callback" is
+// test-controlled; nothing about the mutex/held logic is faked.
 func TestButtonReleaseRacingTimerFireDoesNotFireOnHeld(t *testing.T) {
 	line := newFakeInputLine()
 	var fired int32
@@ -71,9 +78,12 @@ func TestButtonReleaseRacingTimerFireDoesNotFireOnHeld(t *testing.T) {
 
 	started := make(chan struct{})
 	proceed := make(chan struct{})
-	b.testAfterFire = func() {
-		close(started)
-		<-proceed
+	b.afterFunc = func(d time.Duration, f func()) *time.Timer {
+		return time.AfterFunc(d, func() {
+			close(started) // the timer has genuinely fired
+			<-proceed      // held back until the test says go
+			f()            // now run the real (unmodified) Run callback
+		})
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -85,7 +95,7 @@ func TestButtonReleaseRacingTimerFireDoesNotFireOnHeld(t *testing.T) {
 	<-started // the hold timer has fired and is blocked before taking the lock
 
 	line.release() // must win the race: acquires the lock first, uncontended
-	close(proceed) // now let the timer's callback proceed and take the lock
+	close(proceed) // now let the timer's real callback proceed and take the lock
 
 	time.Sleep(20 * time.Millisecond)
 
