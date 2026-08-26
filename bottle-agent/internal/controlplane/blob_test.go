@@ -82,3 +82,47 @@ func TestSendBlobFailsWhenTheSourceIsShorterThanDeclared(t *testing.T) {
 		t.Fatalf("SendBlob() error = %v, want ErrBlobShortRead", err)
 	}
 }
+
+// shortWriter accepts at most one byte per call and reports no error, which
+// violates io.Writer's contract (a conforming writer must return an error
+// whenever it writes less than it was given). A *tls.Conn does conform, so
+// this cannot happen on the wire today — the point is that the header write
+// must not silently truncate if a non-conforming writer is ever substituted.
+type shortWriter struct {
+	written []byte
+	calls   int
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.written = append(w.written, p[0])
+	return 1, nil
+}
+
+func TestWriteAllCompletesAShortWritingWriter(t *testing.T) {
+	w := &shortWriter{}
+	header := []byte(`{"name":"capture.wiglecsv","size_bytes":42}`)
+
+	if err := writeAll(w, header); err != nil {
+		t.Fatalf("writeAll() error = %v", err)
+	}
+	if string(w.written) != string(header) {
+		t.Errorf("wrote %q, want %q", w.written, header)
+	}
+	if w.calls < len(header) {
+		t.Errorf("calls = %d, want at least %d — writeAll must keep going after a partial write", w.calls, len(header))
+	}
+}
+
+func TestWriteAllReportsAWriteError(t *testing.T) {
+	if err := writeAll(failingWriter{}, []byte("header")); err == nil {
+		t.Fatal("writeAll() error = nil, want the underlying write error")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("connection reset") }

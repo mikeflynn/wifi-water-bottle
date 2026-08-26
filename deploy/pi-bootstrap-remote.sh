@@ -69,10 +69,28 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+# RELEASE_VERSION becomes a path component under /opt/bottle-agent/releases,
+# and this script runs as root. bootstrap-pi.sh sanitises the value before
+# sending it, but this script is directly invocable — the manual path in
+# docs/pi-setup.md runs it by hand — so it validates the value itself rather
+# than trusting its caller. Slashes or .. would otherwise place a
+# root-owned release directory anywhere on the filesystem.
+if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+	echo "error: --release-version must match [A-Za-z0-9._-]+ (got '$RELEASE_VERSION')" >&2
+	exit 2
+fi
+case "$RELEASE_VERSION" in
+. | ..)
+	echo "error: --release-version cannot be '.' or '..'" >&2
+	exit 2
+	;;
+esac
+
 if [ "$(id -u)" -ne 0 ]; then
 	echo "error: must run as root (use sudo)" >&2
 	exit 1
 fi
+
 
 for f in bottle-agent bottle-agent.service bottle-agent-link.conf; do
 	if [ ! -f "$SRC_DIR/$f" ]; then

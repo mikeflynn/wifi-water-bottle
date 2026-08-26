@@ -24,6 +24,30 @@ var (
 	ErrBlobShortRead      = errors.New("blob stream ended before the declared size")
 )
 
+// writeAll writes the whole buffer, looping over partial writes.
+//
+// io.Writer's contract already requires a non-nil error whenever a writer
+// returns n < len(p), and the *tls.Conn these headers actually go to
+// conforms — so this loop never iterates in practice. It exists because the
+// buffers it guards are JSON headers immediately followed by a raw byte
+// stream: a silently truncated header would not fail loudly, it would
+// desynchronise the receiver's framing and corrupt whatever followed. That
+// is worth not depending on a contract a substituted writer might break.
+// io.Copy would only detect the case (io.ErrShortWrite), not complete it.
+func writeAll(dst io.Writer, buf []byte) error {
+	for written := 0; written < len(buf); {
+		n, err := dst.Write(buf[written:])
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return io.ErrShortWrite
+		}
+		written += n
+	}
+	return nil
+}
+
 // SendBlob copies exactly size bytes from src to dst. A source that runs out
 // early is an error rather than a short write, so the receiver's own
 // short-read check is never the first thing to notice a bug here.

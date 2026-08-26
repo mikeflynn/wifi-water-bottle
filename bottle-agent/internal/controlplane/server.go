@@ -166,8 +166,7 @@ func (e *safeEncoder) encodeNoNewline(v any) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	_, err = e.conn.Write(data)
-	return err
+	return writeAll(e.conn, data)
 }
 
 // encodeBlobResponse writes v as JSON with no trailing delimiter, exactly
@@ -186,7 +185,7 @@ func (e *safeEncoder) encodeBlobResponse(v any, src io.Reader, size int64) error
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if _, err := e.conn.Write(data); err != nil {
+	if err := writeAll(e.conn, data); err != nil {
 		return err
 	}
 	return SendBlob(e.conn, src, size)
