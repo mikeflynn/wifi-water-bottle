@@ -62,11 +62,32 @@ func (b *Button) Run(ctx context.Context) error {
 			held = true
 			timer = b.afterFunc(b.hold, func() {
 				mu.Lock()
-				fire := held
+				// FIX 2: also require ctx to still be live, under the same
+				// lock as the held read. This narrows — it does not
+				// eliminate — the window between ctx being cancelled and
+				// Run's post-loop timer.Stop() taking effect: a callback
+				// that is already past this lock read when ctx is
+				// cancelled a moment later will still fire. See
+				// TestButtonSkipsFireWhenContextCancelledBeforeTimerCallbackRuns.
+				fire := held && ctx.Err() == nil
 				mu.Unlock()
-				if fire {
-					b.onHeld()
+				if !fire {
+					return
 				}
+				// FIX 1: held is derived entirely from edges, so it cannot
+				// detect a release edge that the kernel or the delivery
+				// goroutine delivers late (or drops). Reconfirm the line's
+				// actual current level immediately before firing — this is
+				// the only source of truth edges cannot provide. Treat an
+				// unconfirmable reading (err != nil) the same as "not
+				// active": firing onHeld runs systemctl poweroff, and
+				// powering off on a reading we could not verify is the
+				// wrong default.
+				active, err := b.line.Level()
+				if err != nil || !active {
+					return
+				}
+				b.onHeld()
 			})
 			return
 		}
