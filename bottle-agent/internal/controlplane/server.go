@@ -40,6 +40,7 @@ type Event struct {
 type Status struct {
 	Ready   bool   `json:"ready"`
 	Survey  string `json:"survey"`
+	GPSFix  bool   `json:"gps_fix"`
 	Message string `json:"message"`
 	// Kismet's web login, so a paired laptop can open the tunnelled UI
 	// without a second credential exchange. It only ever crosses the

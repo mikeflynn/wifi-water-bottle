@@ -7,10 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +21,8 @@ import (
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/gpio"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/gpsd"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
@@ -74,6 +78,48 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+type gpioConfig struct {
+	chip       string
+	buttonPin  int
+	buttonHold time.Duration
+	ledPin     int
+}
+
+const (
+	defaultGPIOChip      = "gpiochip0"
+	defaultButtonPin     = 17
+	defaultLEDPin        = 27
+	defaultButtonHoldStr = "2s"
+)
+
+// loadGPIOConfig reads the GPIO env var overrides. A malformed value for a
+// given var falls back to that var's default and is logged by the caller
+// (via the returned per-field warnings) rather than treated as fatal — a
+// typo in one env var must never prevent the rest of bottle-agent (control
+// plane, tunnel) from starting. loadGPIOConfig never returns an error; the
+// second return value collects human-readable descriptions of any values
+// that fell back, for the caller to log.
+func loadGPIOConfig() (gpioConfig, []string) {
+	var warnings []string
+
+	buttonPin, err := strconv.Atoi(envOr("BOTTLE_AGENT_BUTTON_PIN", strconv.Itoa(defaultButtonPin)))
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("BOTTLE_AGENT_BUTTON_PIN invalid (%v), using default %d", err, defaultButtonPin))
+		buttonPin = defaultButtonPin
+	}
+	ledPin, err := strconv.Atoi(envOr("BOTTLE_AGENT_LED_PIN", strconv.Itoa(defaultLEDPin)))
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("BOTTLE_AGENT_LED_PIN invalid (%v), using default %d", err, defaultLEDPin))
+		ledPin = defaultLEDPin
+	}
+	hold, err := time.ParseDuration(envOr("BOTTLE_AGENT_BUTTON_HOLD", defaultButtonHoldStr))
+	if err != nil {
+		warnings = append(warnings, fmt.Sprintf("BOTTLE_AGENT_BUTTON_HOLD invalid (%v), using default %s", err, defaultButtonHoldStr))
+		hold, _ = time.ParseDuration(defaultButtonHoldStr)
+	}
+	return gpioConfig{chip: defaultGPIOChip, buttonPin: buttonPin, buttonHold: hold, ledPin: ledPin}, warnings
+}
+
 func main() {
 	args := os.Args[1:]
 	var err error
@@ -127,16 +173,28 @@ func runServiceCommand(args []string) error {
 }
 
 func runService(p paths, out io.Writer) error {
-	server, err := startService(p)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	server, handler, err := startService(p)
 	if err != nil {
 		return err
 	}
 	defer server.Close()
 
+	// Hardware watchers belong to the real daemon, not to startService: they
+	// reach for GPIO lines and dial gpsd on a reconnect backoff, and
+	// startService is what the unit tests drive. Wiring them here keeps the
+	// tests off the hardware and off the network, and ties the watchers'
+	// lifetime to the signal context below.
+	gpioCfg, gpioWarnings := loadGPIOConfig()
+	for _, w := range gpioWarnings {
+		log.Printf("gpio: %s", w)
+	}
+	wireGPIO(ctx, gpioCfg, handler)
+
 	fmt.Fprintf(out, "bottle-agent listening at %s (Kismet relay -> %s)\n", controlplane.ListenAddress, kismetAddr)
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
 	<-ctx.Done()
 	fmt.Fprintln(out, "shutting down")
 	return nil
@@ -145,19 +203,21 @@ func runService(p paths, out io.Writer) error {
 // startService performs all the wiring — loading PKI/pairing/job state,
 // constructing the handler, and starting the mTLS listener and Kismet relay
 // — without blocking, so tests can start it, assert it worked, and Close it
-// immediately instead of waiting on an OS signal.
-func startService(p paths) (*controlplane.Server, error) {
+// immediately instead of waiting on an OS signal. It returns the handler so
+// runService can attach the GPIO/gpsd watchers, which deliberately do not
+// start here (see runService).
+func startService(p paths) (*controlplane.Server, *agent.Handler, error) {
 	caPEM, err := os.ReadFile(p.caCertPath())
 	if err != nil {
-		return nil, fmt.Errorf("read CA (run `bottle-agent setup` first): %w", err)
+		return nil, nil, fmt.Errorf("read CA (run `bottle-agent setup` first): %w", err)
 	}
 	roots, err := controlplane.PinnedClientCA(caPEM)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cert, err := tls.LoadX509KeyPair(p.serverCert(), p.serverKey())
 	if err != nil {
-		return nil, fmt.Errorf("load server certificate (run `bottle-agent setup` first): %w", err)
+		return nil, nil, fmt.Errorf("load server certificate (run `bottle-agent setup` first): %w", err)
 	}
 	tlsConfig := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -168,13 +228,13 @@ func startService(p paths) (*controlplane.Server, error) {
 
 	pairings, err := controlplane.NewPersistentPairingStore(p.pairingsPath())
 	if err != nil {
-		return nil, fmt.Errorf("load pairing store: %w", err)
+		return nil, nil, fmt.Errorf("load pairing store: %w", err)
 	}
 
 	h := host.New()
 	jobs, err := lifecycle.NewFileJobs(p.jobsPath())
 	if err != nil {
-		return nil, fmt.Errorf("load job store: %w", err)
+		return nil, nil, fmt.Errorf("load job store: %w", err)
 	}
 	provisioner := lifecycle.NewProvisioner(h, jobs)
 	bus := eventbus.New(0)
@@ -204,13 +264,13 @@ func startService(p paths) (*controlplane.Server, error) {
 	// the one moment they most need in.
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {
-		return nil, fmt.Errorf("start control plane: %w", err)
+		return nil, nil, fmt.Errorf("start control plane: %w", err)
 	}
 
 	relay, err := tunnel.NewServer(kismetAddr, net.Dial)
 	if err != nil {
 		server.Close()
-		return nil, fmt.Errorf("start Kismet tunnel relay: %w", err)
+		return nil, nil, fmt.Errorf("start Kismet tunnel relay: %w", err)
 	}
 	server.SetKismetTunnel(relay)
 
@@ -225,7 +285,7 @@ func startService(p paths) (*controlplane.Server, error) {
 		fmt.Fprintf(os.Stderr, "pending release %s: %v\n", pending.Version, err)
 	}
 
-	return server, nil
+	return server, handler, nil
 }
 
 // readReleaseInfo is what SetReleaseInfo's closure reduces to: the running
@@ -417,4 +477,85 @@ func ensureServerCert(p paths, ca *pki.CA) error {
 		return fmt.Errorf("write server key: %w", err)
 	}
 	return nil
+}
+
+// shutdownTimeout bounds how long the button-triggered poweroff command is
+// allowed to run before Shutdown gives up waiting and reports an error,
+// rather than blocking its goroutine forever against a wedged systemd. 30s
+// is generous for a poweroff to at least get started.
+const shutdownTimeout = 30 * time.Second
+
+// buttonOnHeld builds the callback Button fires once the power button has
+// been held long enough. Split out of wireGPIO (rather than an inline
+// closure there) so it is unit-testable without real GPIO hardware — see
+// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext.
+//
+// The timeout context here MUST derive from context.Background(),
+// NOT from wireGPIO's ctx (which is why this function takes no ctx
+// parameter at all). systemd will SIGTERM the whole agent process as a
+// direct consequence of the poweroff this callback is about to request,
+// which cancels wireGPIO's ctx. Binding the command to that ctx would mean
+// the very command that requests the shutdown gets killed by the shutdown
+// it requested, mid-flight, the moment systemd reacts. Do not "simplify"
+// this by threading ctx through here.
+func buttonOnHeld(handler *agent.Handler) func() {
+	return func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := handler.Shutdown(shutdownCtx); err != nil {
+			log.Printf("gpio: shutdown command failed: %v", err)
+		}
+	}
+}
+
+// wireGPIO starts the power-button and GPS-lock-LED background watchers.
+// Missing GPIO hardware (e.g. running off the Pi) is logged and skipped,
+// not fatal — the rest of the agent must still start. GPS fix state is
+// still tracked via handler.SetGPSFix even if the LED itself is
+// unavailable, so Status/events stay accurate.
+func wireGPIO(ctx context.Context, cfg gpioConfig, handler *agent.Handler) {
+	buttonLine, err := gpio.NewChipInputLine(cfg.chip, cfg.buttonPin)
+	if err != nil {
+		log.Printf("gpio: power button unavailable: %v", err)
+	} else {
+		button := gpio.NewButton(buttonLine, cfg.buttonHold, buttonOnHeld(handler))
+		go func() {
+			if err := button.Run(ctx); err != nil {
+				log.Printf("gpio: power button watcher stopped: %v", err)
+			}
+		}()
+	}
+
+	setLED := func(bool) error { return nil }
+	ledLine, err := gpio.NewChipOutputLine(cfg.chip, cfg.ledPin)
+	if err != nil {
+		log.Printf("gpio: GPS-lock LED unavailable: %v", err)
+	} else {
+		led := gpio.NewLed(ledLine)
+		setLED = led.Set
+		// The button's input line is released via WatchEdges' own
+		// defer-on-ctx-done; the LED's output line has no such built-in
+		// lifetime, so it is opened once and, without this, never closed.
+		// Tie it to the same ctx as everything else here for consistency.
+		if closer, ok := ledLine.(io.Closer); ok {
+			go func() {
+				<-ctx.Done()
+				if err := closer.Close(); err != nil {
+					log.Printf("gpio: closing GPS-lock LED line: %v", err)
+				}
+			}()
+		}
+	}
+
+	watcher := gpsd.NewFixWatcher(host.DefaultGPSDAddr, func(fix bool) {
+		if err := setLED(fix); err != nil {
+			log.Printf("gpio: set LED failed: %v", err)
+		}
+		handler.SetGPSFix(fix)
+	})
+	go func() {
+		if err := watcher.Run(ctx); err != nil {
+			log.Printf("gpsd: fix watcher stopped: %v", err)
+		}
+	}()
 }

@@ -42,6 +42,7 @@ type CredentialStore interface {
 type Status struct {
 	Ready   bool   `json:"ready"`
 	Survey  string `json:"survey"`
+	GPSFix  bool   `json:"gps_fix"`
 	Message string `json:"message"`
 	// Kismet's web login, supplied by the Pi over the authenticated control
 	// plane so the tunnelled UI can be opened without a second credential

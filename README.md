@@ -17,7 +17,7 @@ There is no cloud service, no SSH in the day-to-day path, and no remote shell. T
 | `docs/` | [Pi setup](docs/pi-setup.md), [integration status](docs/integration-status.md), [hardware test procedure](docs/pi-provision-update-test.md), [Kismet tunnel contract](docs/kismet-tunnel.md). |
 | `stl/` | Printable base and mount. |
 
-Two Go modules (`bottle-agent`, `bottle-tui`), Go 1.24+. `bottle-agent` has no third-party dependencies; `bottle-tui` uses Bubble Tea/Lipgloss and `go-keyring`.
+Two Go modules (`bottle-agent`, `bottle-tui`), Go 1.24+. `bottle-agent` has exactly one third-party dependency — `go-gpiocdev`, for the GPIO power button and status LED — and it is confined to Linux-only files behind a build tag, because the GPIO character device is a Linux kernel interface that does not compile anywhere else. Everything else in the agent is standard library, so the agent still builds and its tests still run on a laptop. `bottle-tui` uses Bubble Tea/Lipgloss and `go-keyring`.
 
 ---
 
@@ -36,6 +36,7 @@ Run this only on equipment and RF environments you're authorized to use.
 - **One or more USB Wi-Fi adapters that do real monitor mode.** Provisioning configures every USB radio it finds as its own capture source, so three adapters give roughly three times the channel coverage per pass. The Pi's onboard `wlan0` can technically be a Kismet source, but an external USB adapter is what you want — mt7612u/mt7601u (e.g. Alfa AWUS036ACM) and rt2800usb-class adapters work out of the box on Bookworm. Realtek 88xxau parts need out-of-tree drivers; avoid them unless you like DKMS.
 - **A USB GPS.** Any u-blox-style USB receiver that gpsd recognizes (shows up as `/dev/ttyACM0` or `/dev/ttyUSB0`). A serial/GPIO HAT works too, with an extra step below.
 - **USB battery pack** and a USB breakout, plus the printed base and mount.
+- **Optional: a momentary push button and an LED** on the GPIO header. The button (default BCM 17, held 2 seconds) triggers a clean poweroff, so you can shut the bottle down without a laptop; the LED (default BCM 27) lights while gpsd has a fix, so you can tell at a glance whether a drive is actually recording positions. Both are optional — with nothing wired up, the agent logs that they are unavailable and starts normally. Wiring and the env-var overrides are in [docs/pi-setup.md](docs/pi-setup.md).
 - **A USB Ethernet adapter for the laptop** if your laptop has no Ethernet port — the day-to-day link is a plain Ethernet cable.
 
 ## 1.2 Flash the OS and get SSH
@@ -250,7 +251,7 @@ Eight screens, switched with `1`–`8`, `]`/`[` (bracket keys work even while a 
 
 | Screen | What it does |
 | --- | --- |
-| Dashboard | Connection and agent status. |
+| Dashboard | Connection and agent status, including whether GPS has a fix. |
 | Pairing | Import a profile into the OS credential store. |
 | Provision | Run the Pi-side provisioning job; shows durable phases. |
 | Update | Cross-compiles the agent, pushes it to the Pi, and waits for the boot-verified result. |

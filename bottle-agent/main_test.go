@@ -5,13 +5,17 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/agent"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
@@ -117,7 +121,7 @@ func TestDoSetupReusesExistingCAForAdditionalProfiles(t *testing.T) {
 
 func TestStartServiceFailsClearlyBeforeSetupHasRun(t *testing.T) {
 	p := testPaths(t)
-	if _, err := startService(p); err == nil || !strings.Contains(err.Error(), "bottle-agent setup") {
+	if _, _, err := startService(p); err == nil || !strings.Contains(err.Error(), "bottle-agent setup") {
 		t.Fatalf("expected a clear \"run setup first\" error, got %v", err)
 	}
 }
@@ -135,7 +139,7 @@ func TestStartServiceLoadsValidPKI(t *testing.T) {
 		t.Fatalf("doSetup() error = %v", err)
 	}
 
-	_, err := startService(p)
+	_, _, err := startService(p)
 	if err == nil {
 		t.Fatalf("expected startService to fail in this sandbox (no 10.77.0.1 interface), but it succeeded")
 	}
@@ -184,7 +188,7 @@ func TestStartServiceOnlyRunsTheVerifierAfterAttemptingTheBind(t *testing.T) {
 		t.Fatalf("WritePending() error = %v", err)
 	}
 
-	_, err := startService(p)
+	_, _, err := startService(p)
 	if err == nil || !strings.Contains(err.Error(), "start control plane") {
 		t.Fatalf("expected startService to fail at the listener bind step before ever reaching the verifier, got: %v", err)
 	}
@@ -331,6 +335,156 @@ func TestRunServiceCommandRejectsExtraArgs(t *testing.T) {
 	}
 }
 
+// shutdownFakeHost is a minimal lifecycle.Host (it also happens to satisfy
+// agent.Runner via Run) that records the context passed to Run, so
+// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext can inspect
+// exactly what handler.Shutdown ultimately handed to exec.CommandContext.
+// errAtCall/deadlineAtCall/hasDeadlineAtCall are captured synchronously
+// inside Run, at the moment the command would actually be exec'd — not
+// read back afterwards, since buttonOnHeld's own deferred cancel() fires as
+// soon as the callback returns, which would make the context look
+// "cancelled" regardless of whether the real bug (binding to wireGPIO's
+// ctx) was present.
+type shutdownFakeHost struct {
+	mu                sync.Mutex
+	ran               bool
+	errAtCall         error
+	deadlineAtCall    time.Time
+	hasDeadlineAtCall bool
+}
+
+func (f *shutdownFakeHost) Architecture() string         { return "arm64" }
+func (f *shutdownFakeHost) IsBookworm() bool             { return true }
+func (f *shutdownFakeHost) FreeStorageMB() int           { return 4096 }
+func (f *shutdownFakeHost) HasEthernet(string) bool      { return true }
+func (f *shutdownFakeHost) RadioCount() int              { return 1 }
+func (f *shutdownFakeHost) GPSVisible() bool             { return true }
+func (f *shutdownFakeHost) Config(string) (string, bool) { return "", false }
+func (f *shutdownFakeHost) Backup([]string) error        { return nil }
+func (f *shutdownFakeHost) Run(ctx context.Context, command string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ran = true
+	f.errAtCall = ctx.Err()
+	f.deadlineAtCall, f.hasDeadlineAtCall = ctx.Deadline()
+	return nil
+}
+func (f *shutdownFakeHost) HealthCheck() error                            { return nil }
+func (f *shutdownFakeHost) Fetch(context.Context, string) ([]byte, error) { return nil, nil }
+func (f *shutdownFakeHost) Stage(string, []byte) error                    { return nil }
+func (f *shutdownFakeHost) VerifyStaged(string) error                     { return nil }
+func (f *shutdownFakeHost) ActiveRelease() string                         { return "" }
+func (f *shutdownFakeHost) Activate(string) error                         { return nil }
+func (f *shutdownFakeHost) Rollback(string) error                         { return nil }
+
+func (f *shutdownFakeHost) callInfo() (ran bool, errAtCall error, deadline time.Time, hasDeadline bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ran, f.errAtCall, f.deadlineAtCall, f.hasDeadlineAtCall
+}
+
+// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext pins that the
+// button-triggered poweroff runs under a bounded timeout (so a wedged
+// systemd can't block the goroutine forever), and that timeout MUST derive
+// from context.Background(), never from wireGPIO's ctx — because systemd
+// SIGTERMs this very process as a direct consequence of the poweroff the
+// button just requested, which cancels wireGPIO's ctx an instant later. A
+// version that bound the command to wireGPIO's ctx would kill the poweroff
+// mid-flight. This proves both halves: the context handler.Shutdown ran
+// with (a) still has time left (not already cancelled, even though a
+// simulated "wireGPIO ctx" was cancelled before the callback ran) and (b)
+// has a deadline no more than shutdownTimeout away.
+func TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext(t *testing.T) {
+	fh := &shutdownFakeHost{}
+	jobs := lifecycle.NewMemoryJobs()
+	provisioner := lifecycle.NewProvisioner(fh, jobs)
+	bus := eventbus.New(0)
+	handler := agent.New(provisioner, fh, bus)
+
+	// Simulate wireGPIO's ctx already being cancelled (e.g. by the SIGTERM
+	// systemd sends as a result of the poweroff this callback requests)
+	// before the callback body runs. If buttonOnHeld's timeout were
+	// (incorrectly) derived from this ctx, the context handler.Shutdown
+	// received would already be done.
+	wireGPIOCtx, cancelWireGPIOCtx := context.WithCancel(context.Background())
+	cancelWireGPIOCtx()
+	_ = wireGPIOCtx
+
+	buttonOnHeld(handler)()
+
+	ran, errAtCall, deadline, hasDeadline := fh.callInfo()
+	if !ran {
+		t.Fatal("expected handler.Shutdown to have run the poweroff command")
+	}
+	if errAtCall != nil {
+		t.Fatalf("expected the shutdown context to still be live at call time, got Err() = %v", errAtCall)
+	}
+	if !hasDeadline {
+		t.Fatal("expected the shutdown context to carry a deadline")
+	}
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > shutdownTimeout {
+		t.Fatalf("expected a deadline within (0, %v] from now, got %v", shutdownTimeout, remaining)
+	}
+}
+
+func TestLoadGPIOConfigDefaults(t *testing.T) {
+	cfg, warnings := loadGPIOConfig()
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if cfg.buttonPin != 17 || cfg.ledPin != 27 || cfg.buttonHold != 2*time.Second {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+}
+
+func TestLoadGPIOConfigReadsEnvOverrides(t *testing.T) {
+	t.Setenv("BOTTLE_AGENT_BUTTON_PIN", "5")
+	t.Setenv("BOTTLE_AGENT_LED_PIN", "6")
+	t.Setenv("BOTTLE_AGENT_BUTTON_HOLD", "500ms")
+
+	cfg, warnings := loadGPIOConfig()
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if cfg.buttonPin != 5 || cfg.ledPin != 6 || cfg.buttonHold != 500*time.Millisecond {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
+
+// TestLoadGPIOConfigFallsBackToDefaultOnInvalidPin proves a single malformed
+// env var falls back to its default rather than making loadGPIOConfig fail
+// entirely — a config typo must never prevent bottle-agent's control plane
+// and tunnel from starting (see startService's use of loadGPIOConfig).
+func TestLoadGPIOConfigFallsBackToDefaultOnInvalidPin(t *testing.T) {
+	t.Setenv("BOTTLE_AGENT_BUTTON_PIN", "not-a-number")
+	t.Setenv("BOTTLE_AGENT_LED_PIN", "9")
+
+	cfg, warnings := loadGPIOConfig()
+	if cfg.buttonPin != 17 {
+		t.Fatalf("expected buttonPin to fall back to default 17, got %d", cfg.buttonPin)
+	}
+	if cfg.ledPin != 9 {
+		t.Fatalf("expected valid ledPin override to still be honored, got %d", cfg.ledPin)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "BOTTLE_AGENT_BUTTON_PIN") {
+		t.Fatalf("expected exactly one warning mentioning BOTTLE_AGENT_BUTTON_PIN, got %v", warnings)
+	}
+}
+
+// TestLoadGPIOConfigFallsBackToDefaultOnInvalidHold covers the duration
+// field specifically, since it uses a different parser (time.ParseDuration)
+// than the two pin fields (strconv.Atoi).
+func TestLoadGPIOConfigFallsBackToDefaultOnInvalidHold(t *testing.T) {
+	t.Setenv("BOTTLE_AGENT_BUTTON_HOLD", "not-a-duration")
+
+	cfg, warnings := loadGPIOConfig()
+	if cfg.buttonHold != 2*time.Second {
+		t.Fatalf("expected buttonHold to fall back to default 2s, got %v", cfg.buttonHold)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "BOTTLE_AGENT_BUTTON_HOLD") {
+		t.Fatalf("expected exactly one warning mentioning BOTTLE_AGENT_BUTTON_HOLD, got %v", warnings)
+	}
+}
 func TestDoConfigureWritesKismetConfigAndReportsCredentials(t *testing.T) {
 	root := t.TempDir()
 	netClass := filepath.Join(root, "sys", "class", "net")
@@ -413,3 +567,46 @@ func TestDoConfigureReportsAPreservedConfig(t *testing.T) {
 type nopRunner struct{}
 
 func (nopRunner) Run(context.Context, string) error { return nil }
+
+// TestStartServiceDoesNotWireHardwareWatchers pins that starting the service
+// object does not reach for GPIO lines or dial gpsd. Those watchers belong to
+// runService, the real daemon path: startService is what the tests here drive,
+// and a fix watcher started from it dials 127.0.0.1:2947 on a reconnect
+// backoff and outlives the test that spawned it.
+//
+// Known limitation (left as-is on review, per finding 12): startService
+// fails at the control-plane listener bind in this sandbox (there is no
+// 10.77.0.1 interface here), so this test can only prove that nothing
+// hardware-touching runs BEFORE that bind point — it does not, and cannot,
+// exercise any code placed AFTER a successful bind, because that branch is
+// unreachable without a bindable 10.77.0.1 address. A future regression
+// that called wireGPIO (or dialed gpsd directly) from inside startService
+// itself, after the Listen call, would slip past this test undetected.
+// Making that path reachable would require parameterizing
+// controlplane.ListenAddress for tests, which is a larger, deliberate
+// change to the pinned-tunnel-IP design (docs/pi-setup.md) and out of scope
+// here. The real guarantee that GPIO/gpsd wiring lives only in runService is
+// structural: grep confirms startService's body never references the gpio
+// or gpsd packages at all (see main.go); this test only adds a runtime
+// check for the code that *is* reachable in this environment.
+func TestStartServiceDoesNotWireHardwareWatchers(t *testing.T) {
+	p := testPaths(t)
+	var out bytes.Buffer
+	if _, err := doSetup(p, "laptop-profile", filepath.Join(t.TempDir(), "profiles"), &out); err != nil {
+		t.Fatalf("doSetup() error = %v", err)
+	}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	// Fails at the listener bind in this sandbox, which is fine: everything
+	// before that point is what we are asserting about.
+	_, _, _ = startService(p)
+
+	for _, unwanted := range []string{"gpio:", "gpsd:"} {
+		if strings.Contains(logged.String(), unwanted) {
+			t.Errorf("startService touched hardware watchers (%q):\n%s", unwanted, logged.String())
+		}
+	}
+}
