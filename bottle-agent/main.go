@@ -490,7 +490,7 @@ const shutdownTimeout = 30 * time.Second
 // closure there) so it is unit-testable without real GPIO hardware — see
 // TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext.
 //
-// FIX 3: the timeout context here MUST derive from context.Background(),
+// The timeout context here MUST derive from context.Background(),
 // NOT from wireGPIO's ctx (which is why this function takes no ctx
 // parameter at all). systemd will SIGTERM the whole agent process as a
 // direct consequence of the poweroff this callback is about to request,

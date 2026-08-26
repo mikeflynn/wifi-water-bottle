@@ -383,8 +383,8 @@ func (f *shutdownFakeHost) callInfo() (ran bool, errAtCall error, deadline time.
 	return f.ran, f.errAtCall, f.deadlineAtCall, f.hasDeadlineAtCall
 }
 
-// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext is FIX 3: the
-// button-triggered poweroff must run under a bounded timeout (so a wedged
+// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext pins that the
+// button-triggered poweroff runs under a bounded timeout (so a wedged
 // systemd can't block the goroutine forever), and that timeout MUST derive
 // from context.Background(), never from wireGPIO's ctx — because systemd
 // SIGTERMs this very process as a direct consequence of the poweroff the

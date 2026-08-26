@@ -24,7 +24,7 @@ type chipInputLine struct {
 }
 
 // inputLineOptions are the request options shared by the construction-time
-// probe and the real WatchEdges/Level requests. FIX 4: the probe used to
+// probe and the real WatchEdges/Level requests. The probe used to
 // request only AsInput/AsActiveLow, while WatchEdges separately requested
 // those PLUS WithPullUp, WithBothEdges, WithDebounce and an event handler.
 // Bias (WithPullUp) is exactly the kind of option a driver is most likely
@@ -91,7 +91,7 @@ func (c *chipInputLine) WatchEdges(ctx context.Context, fn func(active bool)) er
 	// that physically-low (pressed, pulled to GND) state as logically
 	// active. So evt.Type == RisingEdge below correctly means "became
 	// active" (pressed), not "released". inputLineOptions is the same set
-	// NewChipInputLine probes with (see FIX 4 comment there); debounce and
+	// NewChipInputLine probes with (see the comment there); debounce and
 	// the event handler are added on top since they don't affect whether
 	// the request itself is accepted.
 	opts := append(append([]gpiocdev.LineReqOption{}, inputLineOptions...),

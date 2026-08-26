@@ -196,8 +196,8 @@ func TestButtonSkipsFireWhenLevelUnconfirmable(t *testing.T) {
 	}
 }
 
-// TestButtonSkipsFireWhenContextCancelledBeforeTimerCallbackRuns is FIX 2:
-// there is a genuine window between WatchEdges returning because ctx was
+// TestButtonSkipsFireWhenContextCancelledBeforeTimerCallbackRuns covers a
+// genuine window: between WatchEdges returning because ctx was
 // cancelled and Run's post-loop timer.Stop() taking effect, during which an
 // already-fired timer callback can be past its lock read and about to call
 // onHeld (e.g. systemctl poweroff) inside a process that has already been
@@ -207,7 +207,7 @@ func TestButtonSkipsFireWhenLevelUnconfirmable(t *testing.T) {
 // always has, just with one more guard in the callback itself.
 //
 // held stays true throughout (no release edge ever arrives) and Level()
-// still reports active, isolating this from the FIX 1 late-release
+// still reports active, isolating this from the late-release
 // scenario: only the ctx-cancellation check should be able to prevent the
 // fire here.
 func TestButtonSkipsFireWhenContextCancelledBeforeTimerCallbackRuns(t *testing.T) {

@@ -62,7 +62,7 @@ func (b *Button) Run(ctx context.Context) error {
 			held = true
 			timer = b.afterFunc(b.hold, func() {
 				mu.Lock()
-				// FIX 2: also require ctx to still be live, under the same
+				// Also require ctx to still be live, under the same
 				// lock as the held read. This narrows — it does not
 				// eliminate — the window between ctx being cancelled and
 				// Run's post-loop timer.Stop() taking effect: a callback
@@ -74,7 +74,7 @@ func (b *Button) Run(ctx context.Context) error {
 				if !fire {
 					return
 				}
-				// FIX 1: held is derived entirely from edges, so it cannot
+				// held is derived entirely from edges, so it cannot
 				// detect a release edge that the kernel or the delivery
 				// goroutine delivers late (or drops). Reconfirm the line's
 				// actual current level immediately before firing — this is
