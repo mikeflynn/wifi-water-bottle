@@ -176,11 +176,22 @@ func runService(p paths, out io.Writer) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	server, err := startService(ctx, p)
+	server, handler, err := startService(ctx, p)
 	if err != nil {
 		return err
 	}
 	defer server.Close()
+
+	// Hardware watchers belong to the real daemon, not to startService: they
+	// reach for GPIO lines and dial gpsd on a reconnect backoff, and
+	// startService is what the unit tests drive. Wiring them here keeps the
+	// tests off the hardware and off the network, and ties the watchers'
+	// lifetime to the signal context below.
+	gpioCfg, gpioWarnings := loadGPIOConfig()
+	for _, w := range gpioWarnings {
+		log.Printf("gpio: %s", w)
+	}
+	wireGPIO(ctx, gpioCfg, handler)
 
 	fmt.Fprintf(out, "bottle-agent listening at %s (Kismet relay -> %s)\n", controlplane.ListenAddress, kismetAddr)
 
@@ -192,19 +203,21 @@ func runService(p paths, out io.Writer) error {
 // startService performs all the wiring — loading PKI/pairing/job state,
 // constructing the handler, and starting the mTLS listener and Kismet relay
 // — without blocking, so tests can start it, assert it worked, and Close it
-// immediately instead of waiting on an OS signal.
-func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
+// immediately instead of waiting on an OS signal. It returns the handler so
+// runService can attach the GPIO/gpsd watchers, which deliberately do not
+// start here (see runService).
+func startService(ctx context.Context, p paths) (*controlplane.Server, *agent.Handler, error) {
 	caPEM, err := os.ReadFile(p.caCertPath())
 	if err != nil {
-		return nil, fmt.Errorf("read CA (run `bottle-agent setup` first): %w", err)
+		return nil, nil, fmt.Errorf("read CA (run `bottle-agent setup` first): %w", err)
 	}
 	roots, err := controlplane.PinnedClientCA(caPEM)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cert, err := tls.LoadX509KeyPair(p.serverCert(), p.serverKey())
 	if err != nil {
-		return nil, fmt.Errorf("load server certificate (run `bottle-agent setup` first): %w", err)
+		return nil, nil, fmt.Errorf("load server certificate (run `bottle-agent setup` first): %w", err)
 	}
 	tlsConfig := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
@@ -215,13 +228,13 @@ func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
 
 	pairings, err := controlplane.NewPersistentPairingStore(p.pairingsPath())
 	if err != nil {
-		return nil, fmt.Errorf("load pairing store: %w", err)
+		return nil, nil, fmt.Errorf("load pairing store: %w", err)
 	}
 
 	h := host.New()
 	jobs, err := lifecycle.NewFileJobs(p.jobsPath())
 	if err != nil {
-		return nil, fmt.Errorf("load job store: %w", err)
+		return nil, nil, fmt.Errorf("load job store: %w", err)
 	}
 	provisioner := lifecycle.NewProvisioner(h, jobs)
 	bus := eventbus.New(0)
@@ -241,12 +254,6 @@ func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
 		return readReleaseInfo(version, h, p.updateOutcomePath())
 	})
 
-	gpioCfg, gpioWarnings := loadGPIOConfig()
-	for _, w := range gpioWarnings {
-		log.Printf("gpio: %s", w)
-	}
-	wireGPIO(ctx, gpioCfg, handler)
-
 	// The control plane binds and starts serving (in its own goroutine)
 	// before the pending-release verifier runs below: it is the operator's
 	// only remote channel into the Pi, and a Pi mid-failed-update — the
@@ -257,13 +264,13 @@ func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
 	// the one moment they most need in.
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {
-		return nil, fmt.Errorf("start control plane: %w", err)
+		return nil, nil, fmt.Errorf("start control plane: %w", err)
 	}
 
 	relay, err := tunnel.NewServer(kismetAddr, net.Dial)
 	if err != nil {
 		server.Close()
-		return nil, fmt.Errorf("start Kismet tunnel relay: %w", err)
+		return nil, nil, fmt.Errorf("start Kismet tunnel relay: %w", err)
 	}
 	server.SetKismetTunnel(relay)
 
@@ -278,7 +285,7 @@ func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
 		fmt.Fprintf(os.Stderr, "pending release %s: %v\n", pending.Version, err)
 	}
 
-	return server, nil
+	return server, handler, nil
 }
 
 // readReleaseInfo is what SetReleaseInfo's closure reduces to: the running

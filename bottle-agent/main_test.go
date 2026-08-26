@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,7 +118,7 @@ func TestDoSetupReusesExistingCAForAdditionalProfiles(t *testing.T) {
 
 func TestStartServiceFailsClearlyBeforeSetupHasRun(t *testing.T) {
 	p := testPaths(t)
-	if _, err := startService(context.Background(), p); err == nil || !strings.Contains(err.Error(), "bottle-agent setup") {
+	if _, _, err := startService(context.Background(), p); err == nil || !strings.Contains(err.Error(), "bottle-agent setup") {
 		t.Fatalf("expected a clear \"run setup first\" error, got %v", err)
 	}
 }
@@ -135,10 +136,7 @@ func TestStartServiceLoadsValidPKI(t *testing.T) {
 		t.Fatalf("doSetup() error = %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel) // stops the gpsd fix-watcher goroutine wireGPIO starts
-
-	_, err := startService(ctx, p)
+	_, _, err := startService(context.Background(), p)
 	if err == nil {
 		t.Fatalf("expected startService to fail in this sandbox (no 10.77.0.1 interface), but it succeeded")
 	}
@@ -187,7 +185,7 @@ func TestStartServiceOnlyRunsTheVerifierAfterAttemptingTheBind(t *testing.T) {
 		t.Fatalf("WritePending() error = %v", err)
 	}
 
-	_, err := startService(context.Background(), p)
+	_, _, err := startService(context.Background(), p)
 	if err == nil || !strings.Contains(err.Error(), "start control plane") {
 		t.Fatalf("expected startService to fail at the listener bind step before ever reaching the verifier, got: %v", err)
 	}
@@ -474,3 +472,30 @@ func TestDoConfigureReportsAPreservedConfig(t *testing.T) {
 type nopRunner struct{}
 
 func (nopRunner) Run(context.Context, string) error { return nil }
+
+// TestStartServiceDoesNotWireHardwareWatchers pins that starting the service
+// object does not reach for GPIO lines or dial gpsd. Those watchers belong to
+// runService, the real daemon path: startService is what the tests here drive,
+// and a fix watcher started from it dials 127.0.0.1:2947 on a reconnect
+// backoff and outlives the test that spawned it.
+func TestStartServiceDoesNotWireHardwareWatchers(t *testing.T) {
+	p := testPaths(t)
+	var out bytes.Buffer
+	if _, err := doSetup(p, "laptop-profile", filepath.Join(t.TempDir(), "profiles"), &out); err != nil {
+		t.Fatalf("doSetup() error = %v", err)
+	}
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	// Fails at the listener bind in this sandbox, which is fine: everything
+	// before that point is what we are asserting about.
+	_, _, _ = startService(context.Background(), p)
+
+	for _, unwanted := range []string{"gpio:", "gpsd:"} {
+		if strings.Contains(logged.String(), unwanted) {
+			t.Errorf("startService touched hardware watchers (%q):\n%s", unwanted, logged.String())
+		}
+	}
+}
