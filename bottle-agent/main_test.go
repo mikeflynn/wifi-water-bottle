@@ -118,7 +118,7 @@ func TestDoSetupReusesExistingCAForAdditionalProfiles(t *testing.T) {
 
 func TestStartServiceFailsClearlyBeforeSetupHasRun(t *testing.T) {
 	p := testPaths(t)
-	if _, _, err := startService(context.Background(), p); err == nil || !strings.Contains(err.Error(), "bottle-agent setup") {
+	if _, _, err := startService(p); err == nil || !strings.Contains(err.Error(), "bottle-agent setup") {
 		t.Fatalf("expected a clear \"run setup first\" error, got %v", err)
 	}
 }
@@ -136,7 +136,7 @@ func TestStartServiceLoadsValidPKI(t *testing.T) {
 		t.Fatalf("doSetup() error = %v", err)
 	}
 
-	_, _, err := startService(context.Background(), p)
+	_, _, err := startService(p)
 	if err == nil {
 		t.Fatalf("expected startService to fail in this sandbox (no 10.77.0.1 interface), but it succeeded")
 	}
@@ -185,7 +185,7 @@ func TestStartServiceOnlyRunsTheVerifierAfterAttemptingTheBind(t *testing.T) {
 		t.Fatalf("WritePending() error = %v", err)
 	}
 
-	_, _, err := startService(context.Background(), p)
+	_, _, err := startService(p)
 	if err == nil || !strings.Contains(err.Error(), "start control plane") {
 		t.Fatalf("expected startService to fail at the listener bind step before ever reaching the verifier, got: %v", err)
 	}
@@ -478,6 +478,22 @@ func (nopRunner) Run(context.Context, string) error { return nil }
 // runService, the real daemon path: startService is what the tests here drive,
 // and a fix watcher started from it dials 127.0.0.1:2947 on a reconnect
 // backoff and outlives the test that spawned it.
+//
+// Known limitation (left as-is on review, per finding 12): startService
+// fails at the control-plane listener bind in this sandbox (there is no
+// 10.77.0.1 interface here), so this test can only prove that nothing
+// hardware-touching runs BEFORE that bind point — it does not, and cannot,
+// exercise any code placed AFTER a successful bind, because that branch is
+// unreachable without a bindable 10.77.0.1 address. A future regression
+// that called wireGPIO (or dialed gpsd directly) from inside startService
+// itself, after the Listen call, would slip past this test undetected.
+// Making that path reachable would require parameterizing
+// controlplane.ListenAddress for tests, which is a larger, deliberate
+// change to the pinned-tunnel-IP design (docs/pi-setup.md) and out of scope
+// here. The real guarantee that GPIO/gpsd wiring lives only in runService is
+// structural: grep confirms startService's body never references the gpio
+// or gpsd packages at all (see main.go); this test only adds a runtime
+// check for the code that *is* reachable in this environment.
 func TestStartServiceDoesNotWireHardwareWatchers(t *testing.T) {
 	p := testPaths(t)
 	var out bytes.Buffer
@@ -491,7 +507,7 @@ func TestStartServiceDoesNotWireHardwareWatchers(t *testing.T) {
 
 	// Fails at the listener bind in this sandbox, which is fine: everything
 	// before that point is what we are asserting about.
-	_, _, _ = startService(context.Background(), p)
+	_, _, _ = startService(p)
 
 	for _, unwanted := range []string{"gpio:", "gpsd:"} {
 		if strings.Contains(logged.String(), unwanted) {

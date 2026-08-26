@@ -53,6 +53,12 @@ type Host struct {
 	serviceNames []string
 }
 
+// DefaultGPSDAddr is the address gpsd listens on by default. It is the one
+// home for that literal: both Host's default and bottle-agent's GPS-lock
+// LED watcher (wireGPIO in main.go) use it, rather than each hardcoding
+// their own copy of "127.0.0.1:2947" that could silently drift apart.
+const DefaultGPSDAddr = "127.0.0.1:2947"
+
 type Option func(*Host)
 
 func WithCommandRunner(r CommandRunner) Option { return func(h *Host) { h.runner = r } }
@@ -74,7 +80,7 @@ func New(opts ...Option) *Host {
 		osReleasePath: "/etc/os-release",
 		netClassRoot:  "/sys/class/net",
 		statfsPath:    "/",
-		gpsdAddr:      "127.0.0.1:2947",
+		gpsdAddr:      DefaultGPSDAddr,
 		kismetAddr:    "127.0.0.1:2501",
 		fetchMaxBytes: 512 << 20,
 		backupDir:     "/var/lib/bottle-agent/backups",

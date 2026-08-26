@@ -82,3 +82,13 @@ func (o *chipOutputLine) Set(active bool) error {
 	}
 	return o.line.SetValue(v)
 }
+
+// Close releases the underlying GPIO line. chipInputLine's line is already
+// released via WatchEdges' `defer line.Close()` when ctx is done; the
+// output line's caller (wireGPIO in main.go) does the equivalent by type-
+// asserting for io.Closer and closing it on ctx-done, so both lines share
+// the same request-on-open/release-on-shutdown lifetime instead of the LED
+// line being opened once and never explicitly released.
+func (o *chipOutputLine) Close() error {
+	return o.line.Close()
+}

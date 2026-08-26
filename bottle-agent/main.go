@@ -176,7 +176,7 @@ func runService(p paths, out io.Writer) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	server, handler, err := startService(ctx, p)
+	server, handler, err := startService(p)
 	if err != nil {
 		return err
 	}
@@ -206,7 +206,7 @@ func runService(p paths, out io.Writer) error {
 // immediately instead of waiting on an OS signal. It returns the handler so
 // runService can attach the GPIO/gpsd watchers, which deliberately do not
 // start here (see runService).
-func startService(ctx context.Context, p paths) (*controlplane.Server, *agent.Handler, error) {
+func startService(p paths) (*controlplane.Server, *agent.Handler, error) {
 	caPEM, err := os.ReadFile(p.caCertPath())
 	if err != nil {
 		return nil, nil, fmt.Errorf("read CA (run `bottle-agent setup` first): %w", err)
@@ -508,9 +508,21 @@ func wireGPIO(ctx context.Context, cfg gpioConfig, handler *agent.Handler) {
 	} else {
 		led := gpio.NewLed(ledLine)
 		setLED = led.Set
+		// The button's input line is released via WatchEdges' own
+		// defer-on-ctx-done; the LED's output line has no such built-in
+		// lifetime, so it is opened once and, without this, never closed.
+		// Tie it to the same ctx as everything else here for consistency.
+		if closer, ok := ledLine.(io.Closer); ok {
+			go func() {
+				<-ctx.Done()
+				if err := closer.Close(); err != nil {
+					log.Printf("gpio: closing GPS-lock LED line: %v", err)
+				}
+			}()
+		}
 	}
 
-	watcher := gpsd.NewFixWatcher("127.0.0.1:2947", func(fix bool) {
+	watcher := gpsd.NewFixWatcher(host.DefaultGPSDAddr, func(fix bool) {
 		if err := setLED(fix); err != nil {
 			log.Printf("gpio: set LED failed: %v", err)
 		}

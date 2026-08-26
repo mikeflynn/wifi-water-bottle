@@ -178,7 +178,7 @@ Both are optional — if the hardware isn't wired up, `bottle-agent` logs that i
 
 **Power button** (default BCM pin **17**): wire a plain push button between that pin and a GND pin. `bottle-agent` uses the Pi's internal pull-up, so nothing external is needed — idle is high, pressed pulls the line to GND. Hold it down for **2 seconds** (default) to trigger `systemctl poweroff`; a short tap does nothing.
 
-**GPS-lock LED** (default BCM pin **27**): wire an LED (with an appropriate current-limiting resistor) between that pin and GND. `bottle-agent` drives it high while `gpsd` reports a 3D fix and low otherwise.
+**GPS-lock LED** (default BCM pin **27**): wire an LED (with an appropriate current-limiting resistor) between that pin and GND. `bottle-agent` drives it high while `gpsd` reports a fix (2D or 3D) and low otherwise.
 
 Override the defaults with environment variables:
 
