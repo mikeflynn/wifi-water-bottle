@@ -16,6 +16,7 @@ set -euo pipefail
 
 PROFILE="laptop-profile"
 IFACE="eth0"
+RELEASE_VERSION="bootstrap"
 CON_NAME="bottle-agent-link"
 PROFILE_DIR="/var/lib/bottle-agent/profiles"
 SSH_PEER="${SSH_CONNECTION%% *}"
@@ -23,14 +24,18 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
 	cat <<'EOF'
-usage: sudo pi-bootstrap-remote.sh [--profile NAME] [--iface IFACE] [--ssh-peer IP]
+usage: sudo pi-bootstrap-remote.sh [--profile NAME] [--iface IFACE] [--ssh-peer IP] [--release-version VERSION]
 
-  --profile NAME   laptop profile to issue and pair (default: laptop-profile)
-  --iface IFACE    interface for the direct link (default: eth0)
-  --ssh-peer IP    address this session arrived from; used to avoid
-                   reconfiguring the interface you are connected over.
-                   Defaults to $SSH_CONNECTION, which sudo usually strips —
-                   bootstrap-pi.sh passes it explicitly.
+  --profile NAME          laptop profile to issue and pair (default: laptop-profile)
+  --iface IFACE           interface for the direct link (default: eth0)
+  --ssh-peer IP           address this session arrived from; used to avoid
+                          reconfiguring the interface you are connected over.
+                          Defaults to $SSH_CONNECTION, which sudo usually strips —
+                          bootstrap-pi.sh passes it explicitly.
+  --release-version NAME  release directory name under /opt/bottle-agent/releases
+                          (default: bootstrap). bootstrap-pi.sh passes the
+                          output of `git describe`; sudo strips environment
+                          variables by default, so this travels as a flag.
 EOF
 }
 
@@ -48,6 +53,10 @@ while [ $# -gt 0 ]; do
 		SSH_PEER="${2-}"
 		shift 2
 		;;
+	--release-version)
+		RELEASE_VERSION="${2:?--release-version needs a value}"
+		shift 2
+		;;
 	-h | --help)
 		usage
 		exit 0
@@ -60,10 +69,28 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
+# RELEASE_VERSION becomes a path component under /opt/bottle-agent/releases,
+# and this script runs as root. bootstrap-pi.sh sanitises the value before
+# sending it, but this script is directly invocable — the manual path in
+# docs/pi-setup.md runs it by hand — so it validates the value itself rather
+# than trusting its caller. Slashes or .. would otherwise place a
+# root-owned release directory anywhere on the filesystem.
+if ! printf '%s' "$RELEASE_VERSION" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+	echo "error: --release-version must match [A-Za-z0-9._-]+ (got '$RELEASE_VERSION')" >&2
+	exit 2
+fi
+case "$RELEASE_VERSION" in
+. | ..)
+	echo "error: --release-version cannot be '.' or '..'" >&2
+	exit 2
+	;;
+esac
+
 if [ "$(id -u)" -ne 0 ]; then
 	echo "error: must run as root (use sudo)" >&2
 	exit 1
 fi
+
 
 for f in bottle-agent bottle-agent.service bottle-agent-link.conf; do
 	if [ ! -f "$SRC_DIR/$f" ]; then
@@ -74,12 +101,32 @@ done
 
 step() { printf '\n== %s\n' "$1"; }
 
-step "Installing the agent binary and systemd unit"
-if systemctl is-active --quiet bottle-agent; then
-	echo "bottle-agent is running; stopping it to replace the binary"
-	systemctl stop bottle-agent
-fi
-install -m 0755 -o root -g root "$SRC_DIR/bottle-agent" /usr/local/bin/bottle-agent
+step "Installing the agent binary into the release layout"
+# Unconditional: `is-active --quiet` reads false while a crash-looping unit
+# sits in "activating" backoff (Restart=on-failure), so a conditional stop
+# can miss it — systemd would then be free to re-exec the unit mid-swap and
+# burn start-limit attempts, and the later `systemctl start` would fail with
+# "start request repeated too quickly" even though the install succeeded.
+systemctl stop bottle-agent || true
+RELEASE_DIR="/opt/bottle-agent/releases/$RELEASE_VERSION"
+install -d -m 0755 "$RELEASE_DIR"
+# Install to a sibling path and rename into place rather than writing
+# "$RELEASE_DIR/bottle-agent" directly: re-running with the same
+# RELEASE_VERSION (the common case — `git describe` is stable per commit)
+# would otherwise overwrite the binary `current` already points at in
+# place. A partial write there (ENOSPC, a truncated scp) aborts under
+# set -e with the live binary truncated and no earlier release to fall back
+# to. `mv -f` within the same directory is a rename(2), so the swap is
+# atomic and a failed copy leaves the previous binary — if any — untouched.
+install -m 0755 "$SRC_DIR/bottle-agent" "$RELEASE_DIR/bottle-agent.new"
+mv -f "$RELEASE_DIR/bottle-agent.new" "$RELEASE_DIR/bottle-agent"
+ln -sfn "$RELEASE_DIR" /opt/bottle-agent/current.tmp
+mv -Tf /opt/bottle-agent/current.tmp /opt/bottle-agent/current
+# The provisioning lifecycle shells out to `bottle-agent configure` by name,
+# so PATH must resolve to whichever release is current.
+rm -f /usr/local/bin/bottle-agent
+ln -sfn /opt/bottle-agent/current/bottle-agent /usr/local/bin/bottle-agent
+
 install -m 0644 -o root -g root "$SRC_DIR/bottle-agent.service" /etc/systemd/system/bottle-agent.service
 systemctl daemon-reload
 systemctl enable bottle-agent

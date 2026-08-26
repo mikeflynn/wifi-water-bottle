@@ -73,7 +73,16 @@ func (o *MTLSStreamOpener) Open(ctx context.Context) (io.ReadWriteCloser, error)
 		}
 		return nil, fmt.Errorf("tunnel hello rejected: %s", ack.Error)
 	}
-	if err := enc.Encode(map[string]any{"type": "request", "version": "bottle-control/1", "id": "kismet-stream", "op": "tunnel"}); err != nil {
+	// The last framed message before the raw handoff is written without
+	// json.Encoder's trailing newline: on the Pi, that byte would otherwise
+	// sit in front of the browser's own first bytes if they land in the
+	// same read as this request, corrupting what Kismet receives.
+	selectRequest, err := json.Marshal(map[string]any{"type": "request", "version": "bottle-control/1", "id": "kismet-stream", "op": "tunnel"})
+	if err != nil {
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("encode Kismet tunnel selection: %w", err)
+	}
+	if _, err := tlsConn.Write(selectRequest); err != nil {
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("select Kismet tunnel: %w", err)
 	}
@@ -84,7 +93,12 @@ func (o *MTLSStreamOpener) Open(ctx context.Context) (io.ReadWriteCloser, error)
 		}
 		return nil, fmt.Errorf("Kismet tunnel rejected: %s", ack.Error)
 	}
-	return &bufferedConn{Conn: tlsConn, reader: reader}, nil
+	// dec may have buffered ahead past the ack: if Kismet's first bytes
+	// landed in the same underlying read as the ack (the Pi hands the
+	// connection to the relay immediately after writing it, with no round
+	// trip in between to prevent that), they are sitting in dec's own
+	// buffer and must be recovered here or they are lost to the caller.
+	return &bufferedConn{Conn: tlsConn, reader: bufio.NewReader(io.MultiReader(dec.Buffered(), reader))}, nil
 }
 func PinnedRoots(caPEM []byte) (*x509.CertPool, error) {
 	roots := x509.NewCertPool()

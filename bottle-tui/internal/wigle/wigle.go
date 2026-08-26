@@ -12,6 +12,8 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -70,6 +72,59 @@ func DecodeRecords(in io.Reader) ([]Record, error) {
 		return nil, fmt.Errorf("decode capture records: %w", err)
 	}
 	return records, nil
+}
+
+// IsCSVInput reports whether a path is an already-formed WiGLE CSV, as Kismet
+// writes directly in wardrive mode, rather than the portable JSON interchange.
+func IsCSVInput(path string) bool {
+	return strings.EqualFold(filepath.Ext(path), ".wiglecsv")
+}
+
+// ReadCSV passes an existing WiGLE CSV through unmodified and reports how many
+// observation rows it carries. Rewriting it would risk changing values Kismet
+// already formatted correctly; the count exists so upload can refuse an empty
+// capture the same way the JSON path does.
+func ReadCSV(r io.Reader) ([]byte, int, error) {
+	payload, err := io.ReadAll(r)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read WiGLE CSV: %w", err)
+	}
+	if !bytes.HasPrefix(payload, []byte("WigleWifi")) {
+		return nil, 0, errors.New(`file does not look like a WiGLE CSV: expected it to start with "WigleWifi"`)
+	}
+	// Normalize CRLF to LF before counting so a "\r" left over from
+	// TrimRight (which only strips "\n") can't produce a phantom line and
+	// let an empty capture slip past the guard below.
+	normalized := strings.ReplaceAll(string(payload), "\r\n", "\n")
+	trimmed := strings.TrimRight(normalized, "\n")
+	var lines []string
+	if trimmed != "" {
+		lines = strings.Split(trimmed, "\n")
+	}
+	// Line 1 is the WigleWifi version preamble, line 2 the column header.
+	rows := len(lines) - 2
+	if rows < 1 {
+		return nil, 0, errors.New("WiGLE CSV contains no observation rows")
+	}
+	return payload, rows, nil
+}
+
+// LoadCSVPayload loads an input path that is already WiGLE CSV, per
+// IsCSVInput, and returns ok=false for anything else (the portable JSON
+// interchange, decoded separately with DecodeRecords). Both the CLI and the
+// TUI's WiGLE screen route a fetched or user-supplied file through this
+// single helper so a .wiglecsv is accepted identically from either surface.
+func LoadCSVPayload(path string) (payload []byte, rows int, ok bool, err error) {
+	if !IsCSVInput(path) {
+		return nil, 0, false, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, 0, true, err
+	}
+	defer file.Close()
+	payload, rows, err = ReadCSV(file)
+	return payload, rows, true, err
 }
 
 func Preview(records []Record) PreviewResult {

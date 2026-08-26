@@ -36,6 +36,20 @@ If the script reports that it **skipped** the interface step, your SSH session w
 
 Then skip to [Day to day](#day-to-day-after-this).
 
+### Migrating an existing Pi
+
+Pis bootstrapped before this layout existed have `/usr/local/bin/bottle-agent`
+as a plain regular file. Re-running `./deploy/bootstrap-pi.sh <user>@<pi>`
+migrates them in place: it replaces that file with a symlink into
+`/opt/bottle-agent/releases/<version>/`, rewrites the systemd unit to point
+at `/opt/bottle-agent/current/bottle-agent`, and reloads and restarts the
+service — except when the interface step is **skipped** (SSH arriving over
+the direct `eth0` link, the exact case a migration is likely to hit): there
+the script stops the agent to replace the binary and leaves it stopped,
+printing the remaining commands, including `sudo systemctl start
+bottle-agent`, to finish from a local console or a reconnect over WiFi. The
+CA, pairings, and job state are untouched either way.
+
 ## The manual path
 
 Exactly what the script does, if you'd rather do it by hand or need to debug a step.
@@ -55,11 +69,23 @@ scp ../deploy/bottle-agent-link.conf <user>@<pi>:~/   # used in step 4
 On the Pi:
 
 ```sh
-sudo mv bottle-agent /usr/local/bin/bottle-agent
+sudo install -d -m 0755 /opt/bottle-agent/releases/manual
+sudo install -m 0755 bottle-agent /opt/bottle-agent/releases/manual/bottle-agent
+sudo ln -sfn /opt/bottle-agent/releases/manual /opt/bottle-agent/current
+sudo rm -f /usr/local/bin/bottle-agent
+sudo ln -sfn /opt/bottle-agent/current/bottle-agent /usr/local/bin/bottle-agent
 sudo mv bottle-agent.service /etc/systemd/system/bottle-agent.service
 sudo systemctl daemon-reload
 sudo systemctl enable bottle-agent
 ```
+
+The binary lives under a versioned release directory
+(`/opt/bottle-agent/releases/<version>/bottle-agent`), `/opt/bottle-agent/current`
+is a symlink to the active release, and `/usr/local/bin/bottle-agent` is a
+symlink to `/opt/bottle-agent/current/bottle-agent`. The `rm -f` before the
+last `ln` matters: on a Pi bootstrapped before this layout existed,
+`/usr/local/bin/bottle-agent` is a regular file, and `ln -sfn` will not
+replace a regular file with a symlink.
 
 `enable` is safe now — the unit has `ConditionPathExists=/etc/bottle-agent/pki/server-cert.pem`, so it won't actually start until after step 2.
 
@@ -166,11 +192,25 @@ A malformed value for any one of these falls back to its default (logged, not fa
 
 Since `bottle-agent` runs under systemd, set these by creating `/etc/bottle-agent/env` (one `KEY=value` per line) — the unit loads it via `EnvironmentFile=-/etc/bottle-agent/env` (the leading `-` makes a missing file harmless) — then `sudo systemctl restart bottle-agent`.
 
-## Known gap
+## Kismet and GPS
 
-`bottle-tui control update` / the TUI's Update screen are wired to the protocol but the agent-side `Update` handler is a deliberate stub (`"update channel resolution is not implemented yet"`) — there's no release-publishing/signing pipeline yet for it to verify against. Provision and Survey are fully wired.
+The bootstrap installs the agent; **provisioning** (TUI Provision screen, or `bottle-tui control provision`) is what turns the Pi into a wardriver. Its `configure` phase runs `bottle-agent configure --preserve-existing --backup-created`, which:
 
-The same gap is why `bootstrap-pi.sh` builds and pushes the binary from your laptop rather than being a `curl … | bash` one-liner: there is no published release artifact for a script on the Pi to fetch.
+- writes `/etc/kismet/kismet_site.conf` (`0640 root:kismet`) with one `source=` line per detected USB radio (named `bottle0`, `bottle1`, …; the onboard radio is excluded unless it's the only one), `gps=gpsd:host=localhost,port=2947,reconnect=true`, a loopback-only web listener on 2501, and a generated `httpd_username`/`httpd_password`;
+- writes `/etc/systemd/system/kismet.service.d/10-bottle-agent.conf` selecting Kismet's shipped wardrive overlay via `--override wardrive` (which also enables wiglecsv logging);
+- creates `/var/lib/kismet/logs`, runs `nmcli device set <iface> managed no` for every capture radio so NetworkManager stops fighting Kismet for them, and enables `gpsd.socket`.
+
+A site config the agent didn't write — identified by a marker comment on its first line — is left completely untouched under `--preserve-existing`, and the lifecycle backs up the old configuration before any of this runs. The generated Kismet password is reused, not rotated, when provisioning runs again.
+
+Radio and GPS presence are checked in a `hardware` phase *after* installation rather than in preflight, so a bare Pi can bootstrap itself. That check re-runs on every attempt: plug in a GPS that was missing, retry the same request ID, and it proceeds.
+
+The full manual equivalent, if you'd rather configure Kismet yourself, is Part 1 of the README.
+
+## Updates
+
+`bottle-tui control update --confirm` (or the TUI's Update screen) builds `bottle-agent` from your local checkout, pushes it to the Pi over the same authenticated connection as everything else, and waits for the Pi to report back. See the README's [Pushing an update](../README.md#pushing-an-update) for the full sequence and why activation is boot-verified rather than checked inline.
+
+This is also why `bootstrap-pi.sh` builds and pushes the binary from your laptop rather than being a `curl … | bash` one-liner: there is no published release artifact — signed or otherwise — for a script on the Pi to fetch. The laptop is the only source of a release.
 
 ## Verification
 

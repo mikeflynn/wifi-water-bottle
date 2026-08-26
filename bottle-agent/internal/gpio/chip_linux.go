@@ -1,4 +1,13 @@
+//go:build linux
+
 package gpio
+
+// The GPIO character device is a Linux kernel interface, and go-gpiocdev
+// does not compile anywhere else. This file is therefore Linux-only, with
+// chip_other.go standing in elsewhere so the agent still builds and its
+// tests still run on a developer's machine — which is every machine except
+// the Pi. The pure logic in button.go/led.go is platform-independent and
+// tested on both.
 
 import (
 	"context"

@@ -13,10 +13,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/agent"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/gpio"
@@ -24,6 +26,7 @@ import (
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/siteconfig"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/tunnel"
 )
 
@@ -34,6 +37,10 @@ const (
 	serverValidity = 10 * 365 * 24 * time.Hour
 	clientValidity = 5 * 365 * 24 * time.Hour
 )
+
+// version identifies the running build. It defaults to "dev" for local and
+// test builds; release builds set it via -ldflags "-X main.version=...".
+var version = "dev"
 
 // paths locates every file bottle-agent reads or writes. defaultPaths()
 // points at the real production locations; tests construct a paths value
@@ -57,6 +64,12 @@ func (p paths) serverCert() string   { return filepath.Join(p.pkiDir, "server-ce
 func (p paths) serverKey() string    { return filepath.Join(p.pkiDir, "server-key.pem") }
 func (p paths) pairingsPath() string { return filepath.Join(p.stateDir, "pairings.json") }
 func (p paths) jobsPath() string     { return filepath.Join(p.stateDir, "jobs.json") }
+func (p paths) pendingReleasePath() string {
+	return filepath.Join(p.stateDir, "pending-release.json")
+}
+func (p paths) updateOutcomePath() string {
+	return filepath.Join(p.stateDir, "last-update.json")
+}
 
 func envOr(key, fallback string) string {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
@@ -110,15 +123,34 @@ func loadGPIOConfig() (gpioConfig, []string) {
 func main() {
 	args := os.Args[1:]
 	var err error
-	if len(args) > 0 && args[0] == "setup" {
+	switch {
+	case len(args) > 0 && args[0] == "setup":
 		err = runSetupCommand(args[1:], os.Stdout)
-	} else {
+	case len(args) > 0 && args[0] == "configure":
+		err = runConfigureCommand(args[1:], os.Stdout)
+	case len(args) > 0 && args[0] == "version":
+		err = runVersionCommand(args[1:], os.Stdout)
+	default:
 		err = runServiceCommand(args)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
+}
+
+// runVersionCommand prints the build's embedded version and exits 0. It
+// deliberately does NOT require root: host.Host.VerifyStaged execs a
+// just-pushed, not-yet-activated release binary with exactly this
+// subcommand before that release is ever trusted with the pending marker or
+// the "current" symlink, and that smoke-run has no reason to need
+// privileges a plain version print doesn't.
+func runVersionCommand(args []string, out io.Writer) error {
+	if len(args) != 0 {
+		return errors.New("usage: bottle-agent version")
+	}
+	fmt.Fprintln(out, version)
+	return nil
 }
 
 func requireRoot() error {
@@ -194,6 +226,20 @@ func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
 	provisioner := lifecycle.NewProvisioner(h, jobs)
 	bus := eventbus.New(0)
 	handler := agent.New(provisioner, h, bus)
+	handler.SetUpdater(lifecycle.NewPushUpdater(h, jobs, p.pendingReleasePath()))
+	// Read on each Status call, so provisioning a Pi mid-session surfaces the
+	// new Kismet login without restarting the service.
+	handler.SetKismetCredentials(func() (string, string) {
+		return siteconfig.ReadCredentials(siteconfig.DefaultConfig(nil).SitePath)
+	})
+	handler.SetCaptureStore(captures.Store{Dir: siteconfig.DefaultConfig(nil).LogDir})
+	// Read on each Status call, so an activation that lands on disk (and the
+	// restart it triggers) surfaces without a further restart of its own,
+	// and so a boot-time verification outcome (including a rollback) is
+	// visible as soon as the Verifier below has written it.
+	handler.SetReleaseInfo(func() (string, string, *controlplane.UpdateOutcome) {
+		return readReleaseInfo(version, h, p.updateOutcomePath())
+	})
 
 	gpioCfg, gpioWarnings := loadGPIOConfig()
 	for _, w := range gpioWarnings {
@@ -201,6 +247,14 @@ func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
 	}
 	wireGPIO(ctx, gpioCfg, handler)
 
+	// The control plane binds and starts serving (in its own goroutine)
+	// before the pending-release verifier runs below: it is the operator's
+	// only remote channel into the Pi, and a Pi mid-failed-update — the
+	// verifier's rollback path SIGTERMs the process — is exactly when that
+	// channel matters most. Blocking the bind on a health check that can
+	// itself take up to a minute (or never return, on the process being
+	// killed out from under it) would leave the operator locked out during
+	// the one moment they most need in.
 	server, err := controlplane.Listen(controlplane.ListenAddress, tlsConfig, pairings, handler)
 	if err != nil {
 		return nil, fmt.Errorf("start control plane: %w", err)
@@ -213,7 +267,38 @@ func startService(ctx context.Context, p paths) (*controlplane.Server, error) {
 	}
 	server.SetKismetTunnel(relay)
 
+	// A pending marker from an update applied on the previous boot is
+	// resolved now that the control plane is already reachable: a
+	// rolled-back or abandoned update is a normal, reportable outcome, not
+	// a reason to refuse to start the service. Run synchronously (not in a
+	// goroutine) so the startup log order still tells the operator what
+	// happened, in order, before runService's own "listening at" message.
+	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 60*time.Second, p.updateOutcomePath())
+	if pending, err := verifier.VerifyPending(); err != nil {
+		fmt.Fprintf(os.Stderr, "pending release %s: %v\n", pending.Version, err)
+	}
+
 	return server, nil
+}
+
+// readReleaseInfo is what SetReleaseInfo's closure reduces to: the running
+// build's version, the currently active release, and the last update
+// verdict Verifier.record persisted to outcomePath, if any. Split out as its
+// own function (rather than an inline closure) so it's directly testable
+// without a bound listener — on a real Pi, the verifier's rollback path
+// SIGTERMs the very process running it, so this file is the only way a
+// laptop ever learns an update rolled back at all.
+func readReleaseInfo(version string, h *host.Host, outcomePath string) (string, string, *controlplane.UpdateOutcome) {
+	active := h.ActiveRelease()
+	outcome, ok, err := lifecycle.LoadOutcome(outcomePath)
+	if err != nil || !ok {
+		return version, active, nil
+	}
+	return version, active, &controlplane.UpdateOutcome{
+		Version: outcome.Version,
+		State:   outcome.State,
+		Message: outcome.Message,
+	}
 }
 
 func runSetupCommand(args []string, out io.Writer) error {
@@ -231,6 +316,53 @@ func runSetupCommand(args []string, out io.Writer) error {
 	}
 	_, err := doSetup(defaultPaths(), *profile, *outDir, out)
 	return err
+}
+
+// runConfigureCommand is what the provisioning lifecycle's "configure" step
+// shells out to. The flags mirror that call site: --preserve-existing keeps a
+// site config this agent does not own, and --backup-created is the lifecycle
+// asserting it already archived the old configuration.
+func runConfigureCommand(args []string, out io.Writer) error {
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("configure", flag.ContinueOnError)
+	preserve := fs.Bool("preserve-existing", false, "leave a Kismet site config this agent did not write untouched")
+	backupCreated := fs.Bool("backup-created", false, "the caller has already backed up the existing configuration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*preserve && !*backupCreated {
+		return errors.New("configure replaces /etc/kismet/kismet_site.conf: pass --preserve-existing, or --backup-created to confirm a backup exists")
+	}
+	cfg := siteconfig.DefaultConfig(shellRunner{})
+	cfg.Overwrite = !*preserve
+	_, err := doConfigure(context.Background(), cfg, out)
+	return err
+}
+
+// doConfigure applies the Kismet wardriver configuration and reports what it
+// did, including the web credentials the operator needs for the tunnel.
+func doConfigure(ctx context.Context, cfg siteconfig.Config, out io.Writer) (siteconfig.Result, error) {
+	result, err := siteconfig.Apply(ctx, cfg)
+	if err != nil {
+		return result, err
+	}
+	if result.Preserved {
+		fmt.Fprintf(out, "Kismet site config preserved (not written by bottle-agent): %s\n", cfg.SitePath)
+	} else {
+		fmt.Fprintf(out, "Kismet configured for wardriving: %s\n", cfg.SitePath)
+	}
+	fmt.Fprintf(out, "  capture radios:    %s\n", strings.Join(result.Interfaces, ", "))
+	fmt.Fprintf(out, "  Kismet web login:  %s / %s\n", result.Username, result.Password)
+	return result, nil
+}
+
+// shellRunner adapts host's sh -c execution to siteconfig.CommandRunner.
+type shellRunner struct{}
+
+func (shellRunner) Run(ctx context.Context, command string) error {
+	return host.New().Run(ctx, command)
 }
 
 // doSetup is the one-time local bootstrap: generate (or reuse) the CA and

@@ -47,6 +47,9 @@ type tunnelModel struct {
 	closing bool
 	err     error
 	history []tunnel.Event
+	// Kismet's web login, fetched from the Pi when the tunnel starts. Held
+	// only in memory for display beside the URL.
+	login kismetLoginMsg
 }
 
 func newTunnelModel(eng *engine) tunnelModel {
@@ -64,6 +67,29 @@ type tunnelStartedMsg struct {
 }
 type tunnelClosedMsg struct{}
 type tunnelTickMsg struct{}
+
+// kismetLoginMsg carries the Pi's Kismet web credentials, which arrive with
+// the Status response rather than being configured on this side.
+type kismetLoginMsg struct {
+	username string
+	password string
+}
+
+// fetchKismetLoginCmd asks the Pi for the Kismet login. A failure is silent:
+// the tunnel itself still works, the operator just types the password.
+func fetchKismetLoginCmd(eng *engine) tea.Cmd {
+	return func() tea.Msg {
+		client := eng.clients.get()
+		if client == nil {
+			return kismetLoginMsg{}
+		}
+		status, err := client.Status(eng.ctx)
+		if err != nil {
+			return kismetLoginMsg{}
+		}
+		return kismetLoginMsg{username: status.KismetUsername, password: status.KismetPassword}
+	}
+}
 
 func tickTunnel() tea.Cmd {
 	return tea.Tick(150*time.Millisecond, func(time.Time) tea.Msg { return tunnelTickMsg{} })
@@ -113,7 +139,10 @@ func (m tunnelModel) Update(msg tea.Msg) (tunnelModel, tea.Cmd) {
 		m.handle = msg.handle
 		m.url = msg.url
 		m.running = true
-		return m, tea.Batch(drainTunnelCmd(m.handle), tickTunnel())
+		return m, tea.Batch(drainTunnelCmd(m.handle), tickTunnel(), fetchKismetLoginCmd(m.eng))
+	case kismetLoginMsg:
+		m.login = msg
+		return m, nil
 	case tunnelTickMsg:
 		if !m.running {
 			return m, nil
@@ -176,7 +205,11 @@ func (m tunnelModel) View() string {
 		status = styleWarn.Render("closing")
 	}
 	out += styleLabel.Render("url:    ") + m.url + "\n"
-	out += styleLabel.Render("status: ") + status + "\n\n"
+	out += styleLabel.Render("status: ") + status + "\n"
+	if m.login.username != "" {
+		out += styleLabel.Render("kismet login: ") + m.login.username + " / " + m.login.password + "\n"
+	}
+	out += "\n"
 	out += styleDim.Render("[c] close tunnel") + "\n\n"
 	for _, ev := range m.history {
 		out += renderTunnelEvent(ev) + "\n"

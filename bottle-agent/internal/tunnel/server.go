@@ -1,9 +1,7 @@
 package tunnel
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -64,31 +62,3 @@ func (s *Server) Serve(ctx context.Context, authenticatedStream io.ReadWriteClos
 		return ctx.Err()
 	}
 }
-
-// ServeTLSRequest consumes the typed stream-selection request and then relays
-// the same authenticated TLS connection. The request is the only remote input
-// used to select Kismet; the destination remains the constructor-pinned address.
-func (s *Server) ServeTLSRequest(ctx context.Context, conn net.Conn, reader *bufio.Reader) error {
-	line, err := reader.ReadBytes('\n')
-	if err != nil {
-		return fmt.Errorf("decode tunnel selection: %w", err)
-	}
-	var request struct {
-		Type string `json:"type"`
-		Op   string `json:"op"`
-	}
-	if err := json.Unmarshal(line, &request); err != nil {
-		return fmt.Errorf("decode tunnel selection: %w", err)
-	}
-	if request.Type != "request" || request.Op != "kismet_stream" {
-		return fmt.Errorf("unsupported stream selection %q", request.Op)
-	}
-	return s.Serve(ctx, &bufferedConn{Conn: conn, reader: reader})
-}
-
-type bufferedConn struct {
-	net.Conn
-	reader *bufio.Reader
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
