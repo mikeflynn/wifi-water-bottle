@@ -2,14 +2,20 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/siteconfig"
 )
 
 func testPaths(t *testing.T) paths {
@@ -152,8 +158,258 @@ func TestStartServiceLoadsValidPKI(t *testing.T) {
 	}
 }
 
+// TestStartServiceOnlyRunsTheVerifierAfterAttemptingTheBind pins the
+// ordering decided in review: the control plane bind is attempted before
+// the pending-release verifier runs, not after. The Pi's mTLS listener is
+// the operator's only remote channel, and the verifier's health check can
+// take up to a minute (or, on the rollback path, end with the process being
+// SIGTERMed) — blocking the bind on that would lock the operator out
+// exactly when a failed update makes them need in most. In this sandbox the
+// bind always fails (10.77.0.1 has no interface here — see
+// TestStartServiceLoadsValidPKI), so this test proves the ordering the only
+// way it can be proven without a bindable address: a marker present before
+// the call is still present, untouched, after a failed bind, because the
+// verifier that would have decided and cleared it never got to run.
+func TestStartServiceOnlyRunsTheVerifierAfterAttemptingTheBind(t *testing.T) {
+	p := testPaths(t)
+	var out bytes.Buffer
+	if _, err := doSetup(p, "laptop-profile", filepath.Join(t.TempDir(), "profiles"), &out); err != nil {
+		t.Fatalf("doSetup() error = %v", err)
+	}
+	if err := os.MkdirAll(p.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pending := lifecycle.Pending{Version: "v2", JobID: "update-v2"}
+	if err := lifecycle.WritePending(p.pendingReleasePath(), pending); err != nil {
+		t.Fatalf("WritePending() error = %v", err)
+	}
+
+	_, err := startService(p)
+	if err == nil || !strings.Contains(err.Error(), "start control plane") {
+		t.Fatalf("expected startService to fail at the listener bind step before ever reaching the verifier, got: %v", err)
+	}
+
+	if _, statErr := os.Stat(p.pendingReleasePath()); statErr != nil {
+		t.Fatalf("expected the pending marker to survive a failed bind untouched (the verifier must not have run), stat err = %v", statErr)
+	}
+
+	jobs, err := lifecycle.NewFileJobs(p.jobsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := jobs.Get("update-v2"); ok {
+		t.Fatal("expected no job to have been recorded for update-v2: the verifier must not run before a failed bind")
+	}
+}
+
+// TestRunVersionCommandPrintsVersionWithoutRoot pins that `bottle-agent
+// version` never calls requireRoot: host.Host.VerifyStaged execs a just-
+// staged, not-yet-trusted release binary with this exact subcommand before
+// writing any pending marker or flipping the symlink, so it must succeed for
+// whatever user is running the update flow, not just root.
+func TestRunVersionCommandPrintsVersionWithoutRoot(t *testing.T) {
+	var out bytes.Buffer
+	if err := runVersionCommand(nil, &out); err != nil {
+		t.Fatalf("runVersionCommand() error = %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != version {
+		t.Fatalf("runVersionCommand() printed %q, want %q", got, version)
+	}
+}
+
+func TestRunVersionCommandRejectsExtraArgs(t *testing.T) {
+	if err := runVersionCommand([]string{"unexpected"}, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected an error for unexpected arguments")
+	}
+}
+
+// TestReadReleaseInfoOmitsLastUpdateWithoutARecordedOutcome pins that a
+// fresh Pi (or one where no update has ever concluded) reports no
+// LastUpdate, rather than a zero-value UpdateOutcome that would read as a
+// real (if empty) verdict.
+func TestReadReleaseInfoOmitsLastUpdateWithoutARecordedOutcome(t *testing.T) {
+	p := testPaths(t)
+	h := host.New(host.WithReleasesDir(filepath.Join(p.stateDir, "releases")), host.WithCurrentLink(filepath.Join(p.stateDir, "current")))
+
+	gotVersion, gotActive, gotLast := readReleaseInfo("v1", h, p.updateOutcomePath())
+
+	if gotVersion != "v1" {
+		t.Errorf("version = %q, want v1", gotVersion)
+	}
+	if gotActive != "" {
+		t.Errorf("active = %q, want empty (no release ever activated)", gotActive)
+	}
+	if gotLast != nil {
+		t.Errorf("last update = %#v, want nil", gotLast)
+	}
+}
+
+// TestReadReleaseInfoSurfacesARollbackRecordedByTheVerifier is the
+// end-to-end-ish test for the dead-half-of-the-feature fix: it drives a real
+// lifecycle.Verifier against a real host.Host through an unhealthy pending
+// release exactly as a boot-time rollback would, then confirms
+// readReleaseInfo — the exact function main.go wires into
+// handler.SetReleaseInfo — surfaces that rollback's UPDATE_ROLLED_BACK
+// message. Before the fix, nothing in production ever wrote an outcome
+// anywhere the laptop could read, so a real rollback was reported as
+// LastUpdate == nil and the laptop just timed out waiting for the agent "to
+// come back".
+func TestReadReleaseInfoSurfacesARollbackRecordedByTheVerifier(t *testing.T) {
+	p := testPaths(t)
+	releasesDir := filepath.Join(p.stateDir, "releases")
+	currentLink := filepath.Join(p.stateDir, "current")
+	if err := os.MkdirAll(filepath.Join(releasesDir, "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(releasesDir, "v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// "current" already points at v2: this simulates the state right after
+	// ApplyPushed activated it and restarted into the agent that is about to
+	// verify it.
+	if err := os.Symlink(filepath.Join(releasesDir, "v2"), currentLink); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &failingHealthCheckRunner{}
+	h := host.New(
+		host.WithCommandRunner(runner),
+		host.WithReleasesDir(releasesDir),
+		host.WithCurrentLink(currentLink),
+		host.WithKismetAddr("127.0.0.1:0"), // nothing listens here; HealthCheck fails regardless
+	)
+
+	if err := os.MkdirAll(p.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pending := lifecycle.Pending{Version: "v2", Previous: "v1", JobID: "update-v2"}
+	if err := lifecycle.WritePending(p.pendingReleasePath(), pending); err != nil {
+		t.Fatal(err)
+	}
+
+	jobs, err := lifecycle.NewFileJobs(p.jobsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := lifecycle.NewVerifier(h, jobs, p.pendingReleasePath(), 10*time.Millisecond, p.updateOutcomePath())
+	if _, err := verifier.VerifyPending(); !errors.Is(err, lifecycle.ErrUpdateRolledBack) {
+		t.Fatalf("VerifyPending() error = %v, want ErrUpdateRolledBack", err)
+	}
+
+	_, gotActive, gotLast := readReleaseInfo("v2", h, p.updateOutcomePath())
+
+	if gotActive != "v1" {
+		t.Errorf("active release = %q, want v1 (rolled back)", gotActive)
+	}
+	if gotLast == nil {
+		t.Fatal("last update = nil, want the rollback outcome surfaced")
+	}
+	if gotLast.Version != "v2" {
+		t.Errorf("last update version = %q, want v2", gotLast.Version)
+	}
+	if !strings.Contains(gotLast.Message, "UPDATE_ROLLED_BACK") {
+		t.Errorf("last update message = %q, want it to contain UPDATE_ROLLED_BACK", gotLast.Message)
+	}
+}
+
+// failingHealthCheckRunner fails `systemctl is-active ...` (what
+// host.Host.HealthCheck runs first) and succeeds at everything else,
+// including the `systemctl restart bottle-agent` that Activate/Rollback run
+// — exactly the shape of a release that boots but never reports healthy.
+type failingHealthCheckRunner struct{}
+
+func (failingHealthCheckRunner) Run(_ context.Context, command string) ([]byte, error) {
+	if strings.HasPrefix(command, "systemctl is-active") {
+		return []byte("inactive"), errors.New("inactive")
+	}
+	return nil, nil
+}
+
 func TestRunServiceCommandRejectsExtraArgs(t *testing.T) {
 	if err := runServiceCommand([]string{"unexpected"}); err == nil {
 		t.Fatalf("expected an error for unexpected arguments")
 	}
 }
+
+func TestDoConfigureWritesKismetConfigAndReportsCredentials(t *testing.T) {
+	root := t.TempDir()
+	netClass := filepath.Join(root, "sys", "class", "net")
+	device := filepath.Join(root, "sys", "devices", "platform", "usb1", "net", "wlan1")
+	if err := os.MkdirAll(filepath.Join(device, "wireless"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(netClass, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(device, filepath.Join(netClass, "wlan1")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := siteconfig.Config{
+		SitePath:     filepath.Join(root, "kismet_site.conf"),
+		DropInPath:   filepath.Join(root, "dropin.conf"),
+		LogDir:       filepath.Join(root, "logs"),
+		NetClassRoot: netClass,
+		KismetBinary: "/usr/bin/kismet",
+		Runner:       nopRunner{},
+		NewPassword:  func() (string, error) { return "s3cret", nil },
+	}
+	var out bytes.Buffer
+
+	result, err := doConfigure(context.Background(), cfg, &out)
+	if err != nil {
+		t.Fatalf("doConfigure() error = %v", err)
+	}
+
+	if len(result.Interfaces) != 1 || result.Interfaces[0] != "wlan1" || result.Password != "s3cret" {
+		t.Errorf("result = %#v", result)
+	}
+	if _, err := os.Stat(cfg.SitePath); err != nil {
+		t.Errorf("site config not written: %v", err)
+	}
+	for _, want := range []string{"wlan1", "s3cret", siteconfig.Username} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestDoConfigureReportsAPreservedConfig(t *testing.T) {
+	root := t.TempDir()
+	netClass := filepath.Join(root, "sys", "class", "net")
+	device := filepath.Join(root, "sys", "devices", "platform", "usb1", "net", "wlan1")
+	if err := os.MkdirAll(filepath.Join(device, "wireless"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(netClass, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(device, filepath.Join(netClass, "wlan1")); err != nil {
+		t.Fatal(err)
+	}
+	sitePath := filepath.Join(root, "kismet_site.conf")
+	if err := os.WriteFile(sitePath, []byte("source=wlan0:type=linuxwifi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := siteconfig.Config{
+		SitePath:     sitePath,
+		DropInPath:   filepath.Join(root, "dropin.conf"),
+		LogDir:       filepath.Join(root, "logs"),
+		NetClassRoot: netClass,
+		KismetBinary: "/usr/bin/kismet",
+		Runner:       nopRunner{},
+		NewPassword:  siteconfig.GeneratePassword,
+	}
+	var out bytes.Buffer
+
+	if _, err := doConfigure(context.Background(), cfg, &out); err != nil {
+		t.Fatalf("doConfigure() error = %v", err)
+	}
+
+	if !strings.Contains(strings.ToLower(out.String()), "preserved") {
+		t.Errorf("output does not tell the operator their config was left alone:\n%s", out.String())
+	}
+}
+
+type nopRunner struct{}
+
+func (nopRunner) Run(context.Context, string) error { return nil }

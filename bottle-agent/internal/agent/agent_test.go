@@ -4,8 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/captures"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 )
@@ -26,6 +31,7 @@ func (fakeHost) Backup([]string) error                         { return nil }
 func (fakeHost) HealthCheck() error                            { return nil }
 func (fakeHost) Fetch(context.Context, string) ([]byte, error) { return nil, nil }
 func (fakeHost) Stage(string, []byte) error                    { return nil }
+func (fakeHost) VerifyStaged(string) error                     { return nil }
 func (fakeHost) ActiveRelease() string                         { return "" }
 func (fakeHost) Activate(string) error                         { return nil }
 func (fakeHost) Rollback(string) error                         { return nil }
@@ -92,13 +98,71 @@ func TestProvisionRejectsMalformedPayload(t *testing.T) {
 	}
 }
 
-func TestUpdateIsNotYetImplemented(t *testing.T) {
+// TestUpdateAlwaysRejectsAndConfirmationIsCheckedFirst pins that the
+// typed-JSON (version, channel) Update path never succeeds — updates only
+// arrive via agent_push now — and that an unconfirmed call is rejected on
+// that basis before Update ever looks at whether it would otherwise proceed.
+func TestUpdateAlwaysRejectsAndConfirmationIsCheckedFirst(t *testing.T) {
 	h, _, _ := newHandler()
 	if _, err := h.Update(context.Background(), nil, true); err == nil {
-		t.Fatalf("expected update to report not implemented")
+		t.Fatalf("expected Update to always reject; it is no longer a valid entry point for an update")
 	}
-	if _, err := h.Update(context.Background(), nil, false); err == nil {
+	_, err := h.Update(context.Background(), nil, false)
+	if err == nil {
 		t.Fatalf("expected confirmation-required error to take precedence")
+	}
+	if !strings.Contains(err.Error(), "confirmation") {
+		t.Fatalf("expected the unconfirmed-call error to mention confirmation, got: %v", err)
+	}
+}
+
+// TestUpdateDirectsCallersToAgentPush pins the actual replacement text: the
+// old "update channel resolution is not implemented yet" stub message is
+// gone, and Update's error concretely names agent_push as where updates now
+// go, rather than just failing to contain the word "implemented".
+func TestUpdateDirectsCallersToAgentPush(t *testing.T) {
+	h, _, _ := newHandler()
+
+	_, err := h.Update(context.Background(), nil, true)
+	if err == nil {
+		t.Fatal("expected Update to reject")
+	}
+	if !strings.Contains(err.Error(), "agent_push") {
+		t.Fatalf("expected Update's error to name agent_push, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("Update still reports the old stub error: %v", err)
+	}
+}
+
+// TestPushReleaseDelegatesToTheConfiguredUpdater exercises PushRelease's
+// happy path end to end through a real *lifecycle.Updater backed by a fake
+// host, confirming the handler actually wires the payload through rather
+// than merely not returning the old stub text.
+func TestPushReleaseDelegatesToTheConfiguredUpdater(t *testing.T) {
+	h, _, _ := newHandler()
+	markerPath := filepath.Join(t.TempDir(), "pending-release.json")
+	jobs := lifecycle.NewMemoryJobs()
+	updater := lifecycle.NewPushUpdater(combinedHost{fakeRunner: &fakeRunner{}}, jobs, markerPath)
+	h.SetUpdater(updater)
+
+	binary := []byte("agent binary bytes")
+	job, err := h.PushRelease(context.Background(), "v2", lifecycle.SHA256(binary), binary)
+	if err != nil {
+		t.Fatalf("PushRelease() error = %v", err)
+	}
+	if job.State != lifecycle.Running {
+		t.Fatalf("job state = %s, want Running (ApplyPushed returns before activation completes)", job.State)
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected a pending marker to be written: %v", err)
+	}
+}
+
+func TestPushReleaseFailsClearlyWithoutAConfiguredUpdater(t *testing.T) {
+	h, _, _ := newHandler()
+	if _, err := h.PushRelease(context.Background(), "v2", "deadbeef", []byte("binary")); err == nil {
+		t.Fatal("expected an error when no updater is configured")
 	}
 }
 
@@ -170,5 +234,98 @@ func TestSurveyPublishesErrorEventOnCommandFailure(t *testing.T) {
 		}
 	default:
 		t.Fatalf("expected an error event to be published")
+	}
+}
+
+func TestStatusCarriesKismetCredentialsToPairedLaptops(t *testing.T) {
+	h, _, _ := newHandler()
+	h.SetKismetCredentials(func() (string, string) { return "bottle", "s3cret" })
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.KismetUsername != "bottle" || status.KismetPassword != "s3cret" {
+		t.Errorf("status = %#v, want the Kismet web login the tunnel needs", status)
+	}
+}
+
+func TestStatusOmitsKismetCredentialsBeforeConfiguration(t *testing.T) {
+	h, _, _ := newHandler()
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.KismetUsername != "" || status.KismetPassword != "" {
+		t.Errorf("status = %#v, want empty credentials on an unconfigured Pi", status)
+	}
+}
+
+func TestStatusReportsTheRunningVersionAndLastUpdate(t *testing.T) {
+	h, _, _ := newHandler()
+	h.SetReleaseInfo(func() (string, string, *controlplane.UpdateOutcome) {
+		return "v0.2.0", "v0.2.0", &controlplane.UpdateOutcome{Version: "v0.2.0", State: "succeeded", Message: "activated"}
+	})
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.Version != "v0.2.0" || status.ActiveRelease != "v0.2.0" {
+		t.Errorf("status = %#v", status)
+	}
+	if status.LastUpdate == nil || status.LastUpdate.State != "succeeded" {
+		t.Errorf("LastUpdate = %#v", status.LastUpdate)
+	}
+}
+
+func TestStatusOmitsReleaseInfoWhenUnset(t *testing.T) {
+	h, _, _ := newHandler()
+
+	status, err := h.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if status.Version != "" || status.LastUpdate != nil {
+		t.Errorf("status = %#v, want empty release info", status)
+	}
+}
+
+func TestCapturesListsFromTheConfiguredStore(t *testing.T) {
+	h, _, _ := newHandler()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Kismet-1.wiglecsv"), []byte("rows"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h.SetCaptureStore(captures.Store{Dir: dir})
+
+	files, err := h.Captures(context.Background())
+	if err != nil {
+		t.Fatalf("Captures() error = %v", err)
+	}
+	if len(files) != 1 || files[0].Name != "Kismet-1.wiglecsv" {
+		t.Fatalf("Captures() = %#v", files)
+	}
+}
+
+func TestCapturesIsEmptyBeforeAStoreIsConfigured(t *testing.T) {
+	h, _, _ := newHandler()
+
+	files, err := h.Captures(context.Background())
+	if err != nil {
+		t.Fatalf("Captures() error = %v", err)
+	}
+	if len(files) != 0 {
+		t.Errorf("Captures() = %#v, want empty", files)
+	}
+}
+
+func TestCaptureOpenRefusesAnUnlistedName(t *testing.T) {
+	h, _, _ := newHandler()
+	h.SetCaptureStore(captures.Store{Dir: t.TempDir()})
+
+	if _, _, err := h.CaptureOpen(context.Background(), "../etc/shadow"); err == nil {
+		t.Error("CaptureOpen() error = nil, want a rejection")
 	}
 }

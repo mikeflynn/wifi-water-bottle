@@ -7,7 +7,7 @@ type globalKeyMap struct {
 	Prev   key.Binding
 	Help   key.Binding
 	Quit   key.Binding
-	Screen [7]key.Binding
+	Screen [8]key.Binding
 }
 
 func newGlobalKeyMap() globalKeyMap {
@@ -16,7 +16,7 @@ func newGlobalKeyMap() globalKeyMap {
 		Prev: key.NewBinding(key.WithKeys("["), key.WithHelp("[", "prev screen")),
 		Help: key.NewBinding(key.WithKeys("?"), key.WithHelp("?", "help")),
 		Quit: key.NewBinding(key.WithKeys("q", "ctrl+c"), key.WithHelp("q", "quit")),
-		Screen: [7]key.Binding{
+		Screen: [8]key.Binding{
 			key.NewBinding(key.WithKeys("1"), key.WithHelp("1", "dashboard")),
 			key.NewBinding(key.WithKeys("2"), key.WithHelp("2", "pairing")),
 			key.NewBinding(key.WithKeys("3"), key.WithHelp("3", "provision")),
@@ -24,6 +24,7 @@ func newGlobalKeyMap() globalKeyMap {
 			key.NewBinding(key.WithKeys("5"), key.WithHelp("5", "survey")),
 			key.NewBinding(key.WithKeys("6"), key.WithHelp("6", "tunnel")),
 			key.NewBinding(key.WithKeys("7"), key.WithHelp("7", "wigle")),
+			key.NewBinding(key.WithKeys("8"), key.WithHelp("8", "captures")),
 		},
 	}
 }

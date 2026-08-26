@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/controlplane"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-tui/internal/tunnel"
 )
 
@@ -53,5 +55,30 @@ func TestTunnelHandleCapsHistoryAt200(t *testing.T) {
 	}
 	if got := len(h.snapshot()); got != 200 {
 		t.Fatalf("expected history capped at 200, got %d", got)
+	}
+}
+
+func TestTunnelViewShowsKismetLoginOnceKnown(t *testing.T) {
+	m := tunnelModel{eng: &engine{clients: &clientHolder{}}}
+	m.eng.clients.set(&controlplane.Client{})
+	m.running = true
+	m.url = "http://127.0.0.1:2501"
+
+	m, _ = m.Update(kismetLoginMsg{username: "bottle", password: "s3cret"})
+
+	view := m.View()
+	if !strings.Contains(view, "bottle") || !strings.Contains(view, "s3cret") {
+		t.Errorf("tunnel view does not show the Kismet login:\n%s", view)
+	}
+}
+
+func TestTunnelViewOmitsLoginLineWhenUnconfigured(t *testing.T) {
+	m := tunnelModel{eng: &engine{clients: &clientHolder{}}}
+	m.eng.clients.set(&controlplane.Client{})
+	m.running = true
+	m.url = "http://127.0.0.1:2501"
+
+	if view := m.View(); strings.Contains(strings.ToLower(view), "kismet login") {
+		t.Errorf("expected no login line before credentials are known:\n%s", view)
 	}
 }
