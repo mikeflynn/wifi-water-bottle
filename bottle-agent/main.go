@@ -479,6 +479,35 @@ func ensureServerCert(p paths, ca *pki.CA) error {
 	return nil
 }
 
+// shutdownTimeout bounds how long the button-triggered poweroff command is
+// allowed to run before Shutdown gives up waiting and reports an error,
+// rather than blocking its goroutine forever against a wedged systemd. 30s
+// is generous for a poweroff to at least get started.
+const shutdownTimeout = 30 * time.Second
+
+// buttonOnHeld builds the callback Button fires once the power button has
+// been held long enough. Split out of wireGPIO (rather than an inline
+// closure there) so it is unit-testable without real GPIO hardware — see
+// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext.
+//
+// FIX 3: the timeout context here MUST derive from context.Background(),
+// NOT from wireGPIO's ctx (which is why this function takes no ctx
+// parameter at all). systemd will SIGTERM the whole agent process as a
+// direct consequence of the poweroff this callback is about to request,
+// which cancels wireGPIO's ctx. Binding the command to that ctx would mean
+// the very command that requests the shutdown gets killed by the shutdown
+// it requested, mid-flight, the moment systemd reacts. Do not "simplify"
+// this by threading ctx through here.
+func buttonOnHeld(handler *agent.Handler) func() {
+	return func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := handler.Shutdown(shutdownCtx); err != nil {
+			log.Printf("gpio: shutdown command failed: %v", err)
+		}
+	}
+}
+
 // wireGPIO starts the power-button and GPS-lock-LED background watchers.
 // Missing GPIO hardware (e.g. running off the Pi) is logged and skipped,
 // not fatal — the rest of the agent must still start. GPS fix state is
@@ -489,11 +518,7 @@ func wireGPIO(ctx context.Context, cfg gpioConfig, handler *agent.Handler) {
 	if err != nil {
 		log.Printf("gpio: power button unavailable: %v", err)
 	} else {
-		button := gpio.NewButton(buttonLine, cfg.buttonHold, func() {
-			if err := handler.Shutdown(context.Background()); err != nil {
-				log.Printf("gpio: shutdown command failed: %v", err)
-			}
-		})
+		button := gpio.NewButton(buttonLine, cfg.buttonHold, buttonOnHeld(handler))
 		go func() {
 			if err := button.Run(ctx); err != nil {
 				log.Printf("gpio: power button watcher stopped: %v", err)

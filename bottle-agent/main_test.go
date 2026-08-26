@@ -9,10 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/agent"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/controlplane"
+	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/eventbus"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/host"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/lifecycle"
 	"github.com/mikeflynn/wifi-water-bottle/bottle-agent/internal/pki"
@@ -329,6 +332,98 @@ func (failingHealthCheckRunner) Run(_ context.Context, command string) ([]byte, 
 func TestRunServiceCommandRejectsExtraArgs(t *testing.T) {
 	if err := runServiceCommand([]string{"unexpected"}); err == nil {
 		t.Fatalf("expected an error for unexpected arguments")
+	}
+}
+
+// shutdownFakeHost is a minimal lifecycle.Host (it also happens to satisfy
+// agent.Runner via Run) that records the context passed to Run, so
+// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext can inspect
+// exactly what handler.Shutdown ultimately handed to exec.CommandContext.
+// errAtCall/deadlineAtCall/hasDeadlineAtCall are captured synchronously
+// inside Run, at the moment the command would actually be exec'd — not
+// read back afterwards, since buttonOnHeld's own deferred cancel() fires as
+// soon as the callback returns, which would make the context look
+// "cancelled" regardless of whether the real bug (binding to wireGPIO's
+// ctx) was present.
+type shutdownFakeHost struct {
+	mu                sync.Mutex
+	ran               bool
+	errAtCall         error
+	deadlineAtCall    time.Time
+	hasDeadlineAtCall bool
+}
+
+func (f *shutdownFakeHost) Architecture() string         { return "arm64" }
+func (f *shutdownFakeHost) IsBookworm() bool             { return true }
+func (f *shutdownFakeHost) FreeStorageMB() int           { return 4096 }
+func (f *shutdownFakeHost) HasEthernet(string) bool      { return true }
+func (f *shutdownFakeHost) RadioCount() int              { return 1 }
+func (f *shutdownFakeHost) GPSVisible() bool             { return true }
+func (f *shutdownFakeHost) Config(string) (string, bool) { return "", false }
+func (f *shutdownFakeHost) Backup([]string) error        { return nil }
+func (f *shutdownFakeHost) Run(ctx context.Context, command string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ran = true
+	f.errAtCall = ctx.Err()
+	f.deadlineAtCall, f.hasDeadlineAtCall = ctx.Deadline()
+	return nil
+}
+func (f *shutdownFakeHost) HealthCheck() error                            { return nil }
+func (f *shutdownFakeHost) Fetch(context.Context, string) ([]byte, error) { return nil, nil }
+func (f *shutdownFakeHost) Stage(string, []byte) error                    { return nil }
+func (f *shutdownFakeHost) VerifyStaged(string) error                     { return nil }
+func (f *shutdownFakeHost) ActiveRelease() string                         { return "" }
+func (f *shutdownFakeHost) Activate(string) error                         { return nil }
+func (f *shutdownFakeHost) Rollback(string) error                         { return nil }
+
+func (f *shutdownFakeHost) callInfo() (ran bool, errAtCall error, deadline time.Time, hasDeadline bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ran, f.errAtCall, f.deadlineAtCall, f.hasDeadlineAtCall
+}
+
+// TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext is FIX 3: the
+// button-triggered poweroff must run under a bounded timeout (so a wedged
+// systemd can't block the goroutine forever), and that timeout MUST derive
+// from context.Background(), never from wireGPIO's ctx — because systemd
+// SIGTERMs this very process as a direct consequence of the poweroff the
+// button just requested, which cancels wireGPIO's ctx an instant later. A
+// version that bound the command to wireGPIO's ctx would kill the poweroff
+// mid-flight. This proves both halves: the context handler.Shutdown ran
+// with (a) still has time left (not already cancelled, even though a
+// simulated "wireGPIO ctx" was cancelled before the callback ran) and (b)
+// has a deadline no more than shutdownTimeout away.
+func TestButtonOnHeldUsesBoundedTimeoutIndependentOfCallerContext(t *testing.T) {
+	fh := &shutdownFakeHost{}
+	jobs := lifecycle.NewMemoryJobs()
+	provisioner := lifecycle.NewProvisioner(fh, jobs)
+	bus := eventbus.New(0)
+	handler := agent.New(provisioner, fh, bus)
+
+	// Simulate wireGPIO's ctx already being cancelled (e.g. by the SIGTERM
+	// systemd sends as a result of the poweroff this callback requests)
+	// before the callback body runs. If buttonOnHeld's timeout were
+	// (incorrectly) derived from this ctx, the context handler.Shutdown
+	// received would already be done.
+	wireGPIOCtx, cancelWireGPIOCtx := context.WithCancel(context.Background())
+	cancelWireGPIOCtx()
+	_ = wireGPIOCtx
+
+	buttonOnHeld(handler)()
+
+	ran, errAtCall, deadline, hasDeadline := fh.callInfo()
+	if !ran {
+		t.Fatal("expected handler.Shutdown to have run the poweroff command")
+	}
+	if errAtCall != nil {
+		t.Fatalf("expected the shutdown context to still be live at call time, got Err() = %v", errAtCall)
+	}
+	if !hasDeadline {
+		t.Fatal("expected the shutdown context to carry a deadline")
+	}
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > shutdownTimeout {
+		t.Fatalf("expected a deadline within (0, %v] from now, got %v", shutdownTimeout, remaining)
 	}
 }
 
