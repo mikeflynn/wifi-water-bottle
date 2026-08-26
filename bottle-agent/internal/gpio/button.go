@@ -13,6 +13,13 @@ type Button struct {
 	line   InputLine
 	hold   time.Duration
 	onHeld func()
+
+	// testAfterFire, if set, is invoked by the hold timer's callback before
+	// it attempts to acquire the button's lock. It exists only so tests can
+	// deterministically force the release-races-the-timer interleaving
+	// (see TestButtonReleaseRacingTimerFireDoesNotFireOnHeld) instead of
+	// relying on real-time races. Left nil in production.
+	testAfterFire func()
 }
 
 func NewButton(line InputLine, hold time.Duration, onHeld func()) *Button {
@@ -20,30 +27,66 @@ func NewButton(line InputLine, hold time.Duration, onHeld func()) *Button {
 }
 
 // Run blocks until ctx is done or the underlying line fails.
+//
+// held tracks whether the line is currently within one continuous
+// active-until-inactive press cycle. It does double duty:
+//   - While held is true, a further ACTIVE edge is ignored (per the design
+//     spec: further edges are ignored until the line goes inactive again),
+//     so a duplicate/bouncing rising edge can't re-arm a second timer and
+//     fire onHeld twice for what is physically one hold.
+//   - held is set false at the START of release handling, before the
+//     release path does anything else, and the timer's own callback reads
+//     it only after acquiring the same lock. So if a release and the
+//     timer's fire race for the lock, whichever gets it first decides the
+//     outcome, and there is no window where onHeld can run after the
+//     operator has already been recorded as having released: either the
+//     callback observes held==true (release hasn't run yet: legitimate
+//     fire) or held==false (release already completed: onHeld is skipped).
 func (b *Button) Run(ctx context.Context) error {
 	var mu sync.Mutex
 	var timer *time.Timer
-	fired := false
+	held := false
 
-	return b.line.WatchEdges(ctx, func(active bool) {
+	err := b.line.WatchEdges(ctx, func(active bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		if active {
-			fired = false
+			if held {
+				// Duplicate active edge mid-hold: ignored until the line
+				// goes inactive, per design.
+				return
+			}
+			held = true
 			timer = time.AfterFunc(b.hold, func() {
+				if b.testAfterFire != nil {
+					b.testAfterFire()
+				}
 				mu.Lock()
-				already := fired
-				fired = true
+				fire := held
 				mu.Unlock()
-				if !already {
+				if fire {
 					b.onHeld()
 				}
 			})
 			return
 		}
+		held = false
 		if timer != nil {
 			timer.Stop()
 			timer = nil
 		}
 	})
+
+	// If ctx cancellation unblocked WatchEdges while a press was still in
+	// flight, an armed-but-unfired timer must not be left ticking: it would
+	// fire onHeld (e.g. systemctl poweroff) inside an already-dying
+	// process, well after the service was told to stop.
+	mu.Lock()
+	if timer != nil {
+		timer.Stop()
+		timer = nil
+	}
+	mu.Unlock()
+
+	return err
 }
